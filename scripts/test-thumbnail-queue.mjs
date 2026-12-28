@@ -17,7 +17,7 @@ try {
   const binary = path.join(temporary, "queue-tests");
   run("/usr/bin/xcrun", ["swiftc", "-swift-version", "5", "-target", `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macos13.0`,
     "-module-cache-path", cache, "-framework", "CoreGraphics",
-    ...["quick-look/native/PreviewDocument.swift", "quick-look/thumbnail/ThumbnailQueue.swift", "quick-look/thumbnail/QueueTests/main.swift"].map((file) => path.join(root, file)),
+    ...["quick-look/native/PreviewDocument.swift", "quick-look/native/GltfSnapshot.swift", "quick-look/thumbnail/ThumbnailQueue.swift", "quick-look/thumbnail/QueueTests/main.swift"].map((file) => path.join(root, file)),
     "-o", binary]);
   run(binary, []);
 } finally {

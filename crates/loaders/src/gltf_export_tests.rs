@@ -302,7 +302,8 @@ fn embedded_gltf_invalid_resources_never_overwrite_existing_destination() {
     for data in invalid {
         std::fs::write(&source, data).unwrap();
         assert!(
-            export_model_gltf(&source, &destination).is_err(),
+            export_model_gltf(&source, &destination).is_err()
+                && export_model_glb(&source, &destination).is_err(),
             "must reject {data}"
         );
         assert_eq!(std::fs::read(&destination).unwrap(), original);
@@ -321,7 +322,7 @@ fn embedded_gltf_exports_stl_geometry() {
     export_model_gltf(&source, &destination).unwrap();
     assert_eq!(std::fs::read_to_string(source).unwrap(), data);
     drop(input);
-    gltf::import_slice(&std::fs::read(&destination).unwrap()).unwrap();
+    gltf::import_slice(std::fs::read(&destination).unwrap()).unwrap();
     let summary = crate::load_scene_summary(&destination, None).unwrap();
     assert_eq!((summary.vertex_count, summary.triangle_count), (3, 1));
     assert_eq!((summary.bounds_w, summary.bounds_h), (2.0, 3.0));
@@ -362,4 +363,136 @@ fn embedded_gltf_exports_bundled_obj_materials_and_geometry() {
         .as_str()
         .unwrap()
         .starts_with("data:"));
+}
+
+#[test]
+fn exports_preserve_model_and_referenced_resources_including_aliases() {
+    let dir = TempDir::new();
+    let source = super::tests::write_standard_cube_fixture(&dir.0, true);
+    let bin = dir.0.join("geometry.bin");
+    let texture = dir.0.join("texture.png");
+    for dest in [&source, &bin, &texture] {
+        let original = std::fs::read(dest).unwrap();
+        for export in [export_model_glb, export_model_gltf] {
+            let error = export(&source, dest).unwrap_err().to_string();
+            assert!(error.contains("MODEL_EXPORT_PROTECTED"), "{error}");
+            assert_eq!(std::fs::read(dest).unwrap(), original);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let link = dir.0.join("link.glb");
+        let hard = dir.0.join("hard.gltf");
+        std::os::unix::fs::symlink(&texture, &link).unwrap();
+        std::fs::hard_link(&bin, &hard).unwrap();
+        for dest in [&hard, &link] {
+            let original = std::fs::read(dest).unwrap();
+            for export in [export_model_glb, export_model_gltf] {
+                assert!(export(&source, dest).is_err());
+                assert_eq!(std::fs::read(dest).unwrap(), original);
+            }
+        }
+    }
+    let obj = dir.0.join("mesh.obj");
+    let mtl = dir.0.join("plain.mtl");
+    std::fs::write(&obj, b"mtllib plain.mtl\n").unwrap();
+    std::fs::write(&mtl, b"newmtl plain\nmap_Kd texture.png\n").unwrap();
+    for dest in [&mtl, &texture] {
+        let original = std::fs::read(dest).unwrap();
+        for export in [export_model_glb, export_model_gltf] {
+            assert!(export(&obj, dest)
+                .unwrap_err()
+                .to_string()
+                .contains("MODEL_EXPORT_PROTECTED"));
+            assert_eq!(std::fs::read(dest).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn malformed_glb_header_or_chunk_length_cannot_truncate_a_destination_or_panic() {
+    let dir = TempDir::new();
+    let source = super::tests::write_standard_cube_fixture(&dir.0, false);
+    let glb = dir.0.join("bad.glb");
+    let dest = dir.0.join("existing");
+    std::fs::write(&dest, b"keep").unwrap();
+    let bytes = pack_gltf(&source).unwrap();
+    let bin_at = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    for (pos, value) in [
+        (8, 0),
+        (8, 11),
+        (8, u32::MAX),
+        (12, u32::MAX),
+        (bin_at, 0),
+        (bin_at, u32::MAX),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(&glb, &invalid).unwrap();
+        for export in [export_model_glb, export_model_gltf, crate::export_model_obj] {
+            assert!(export(&glb, &dest).is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        }
+        assert!(crate::export_model_stl(&glb, &dest, 1.).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&glb).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn converted_mesh_exports_use_the_current_cache_and_protect_it_from_overwrite() {
+    use crate::converted_import::{begin_static_import, cached_glb, finish_static_import};
+    let dir = TempDir::new();
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let mut payload = Vec::new();
+    for n in [1u32, 3] {
+        payload.extend(n.to_le_bytes());
+    }
+    for p in [[0f32, 0., 0.], [2., 0., 0.], [0., 3., 0.]] {
+        for c in p.into_iter().chain([0., 0., 1.]) {
+            payload.extend(c.to_le_bytes());
+        }
+        payload.extend([255, 128, 0, 255]);
+    }
+    for ext in ["ply", "fbx", "dae"] {
+        let source = dir.0.join(format!("model.{ext}"));
+        std::fs::write(&source, b"source").unwrap();
+        let (ticket, _) = begin_static_import(&source, &flag).unwrap().unwrap();
+        finish_static_import(ticket, &payload, &flag).unwrap();
+        let cache = cached_glb(&source).unwrap();
+        let original = std::fs::read(&cache).unwrap();
+        let export_stl = |source: &Path, dest: &Path| crate::export_model_stl(source, dest, 1.);
+        type Export = fn(&Path, &Path) -> Result<(), LoadError>;
+        let exports: [(&str, Export); 4] = [
+            ("glb", export_model_glb),
+            ("gltf", export_model_gltf),
+            ("obj", crate::export_model_obj),
+            ("stl", export_stl),
+        ];
+        for (suffix, export) in exports {
+            let dest = dir.0.join(format!("out.{suffix}"));
+            export(&source, &dest).unwrap();
+            if suffix == "obj" {
+                assert!(std::fs::read_to_string(&dest).unwrap().contains("v 2 0 0"));
+            } else {
+                let summary = crate::load_scene_summary(&dest, None).unwrap();
+                assert_eq!(summary.triangle_count, 1);
+                assert_eq!((summary.bounds_w, summary.bounds_h), (2., 3.));
+            }
+            assert!(export(&source, &cache).is_err());
+            assert!(export(&source, &source).is_err());
+            assert_eq!(std::fs::read(&source).unwrap(), b"source");
+            assert_eq!(std::fs::read(&cache).unwrap(), original);
+        }
+        std::fs::write(&source, b"modified source").unwrap();
+        for (suffix, export) in exports {
+            let dest = dir.0.join(format!("out.{suffix}"));
+            let before = std::fs::read(&dest).unwrap();
+            assert!(export(&source, &dest)
+                .unwrap_err()
+                .to_string()
+                .contains("STATIC_IMPORT_CHANGED"));
+            assert_eq!(std::fs::read(&dest).unwrap(), before);
+        }
+    }
 }

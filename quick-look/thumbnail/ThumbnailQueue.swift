@@ -50,6 +50,7 @@ final class ThumbnailQueue {
     private var renderer: ThumbnailRenderOperation?
     private var isPumping = false
     private var completionDepth = 0
+    private var criticalMemoryPressure = false
 
     init(timeout: TimeInterval = 15, maximumRequests: Int = 64,
          read: @escaping Read = ThumbnailQueue.readDocument,
@@ -63,6 +64,7 @@ final class ThumbnailQueue {
 
     func enqueue(url: URL, pixels: Int, completion: @escaping (Result<CGImage, Error>) -> Void) {
         precondition(Thread.isMainThread)
+        guard !criticalMemoryPressure else { completion(.failure(PreviewFailure.memoryPressure)); return }
         guard pending.count < maximumRequests else { completion(.failure(PreviewFailure.tooLarge)); return }
         let job = Job(url: url, pixels: pixels, expiresAt: .now() + timeout, completion: completion)
         pending[job.id] = job
@@ -74,6 +76,17 @@ final class ThumbnailQueue {
         pump()
     }
 
+    func setCriticalMemoryPressure(_ critical: Bool) {
+        precondition(Thread.isMainThread)
+        criticalMemoryPressure = critical
+        guard critical else { return }
+        // Set the flag before firing any callbacks. Cancelling the current
+        // renderer must not start the next queued file while memory is tight.
+        for id in Array(pending.keys) {
+            finish(id, .failure(PreviewFailure.memoryPressure))
+        }
+    }
+
     private static func readDocument(_ url: URL, _ cancellation: ThumbnailReadCancellation,
                                      _ completion: @escaping (Result<PreviewDocument, Error>) -> Void) {
         DispatchQueue.global(qos: .utility).async {
@@ -82,7 +95,7 @@ final class ThumbnailQueue {
     }
 
     private func pump() {
-        guard !isPumping, completionDepth == 0 else { return }
+        guard !criticalMemoryPressure, !isPumping, completionDepth == 0 else { return }
         isPumping = true
         defer { isPumping = false }
         while active == nil, reading.count < 2, !waiting.isEmpty {

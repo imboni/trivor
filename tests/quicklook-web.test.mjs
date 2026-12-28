@@ -12,8 +12,8 @@ const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const exports = {};
-vm.runInNewContext(code, { exports, TextDecoder, atob });
-const { inspectGlb, LIMITS, THUMBNAIL_LIMITS, PREVIEW_LIMITS, MAX_PREVIEW_LIMITS, resolvePreviewBudget } = exports;
+vm.runInNewContext(code, { exports, TextDecoder, TextEncoder, atob });
+const { inspectGlb, prepareThumbnailModel, LIMITS, THUMBNAIL_LIMITS, PREVIEW_LIMITS, MAX_PREVIEW_LIMITS, resolvePreviewBudget } = exports;
 
 function box() {
   return {
@@ -300,6 +300,24 @@ test("Quick Look rejects network, local-file and executable resource URIs includ
   }
 });
 
+test("Quick Look charges the complete embedded buffer and subtracts base64 padding", () => {
+  const json = box();
+  const uri = bytes => `data:application/octet-stream;base64,${Buffer.alloc(bytes).toString("base64")}`;
+  for (const bytes of [166, 167]) {
+    json.buffers[0].uri = uri(bytes);
+    rejects(json, "invalid");
+  }
+  json.buffers[0].uri = uri(256);
+  assert.equal(inspectGlb(glb(json)).geometryBytes, 256);
+  assert.throws(() => inspectGlb(glb(json), { ...LIMITS, geometry: 255 }), e => e.code === "tooLarge");
+});
+
+test("Quick Look rejects ambiguous image sources and mismatched MIME declarations before decoding", () => {
+  const uri = `data:image/png;base64,${pngHeader(1, 1).toString("base64")}`;
+  rejects({ ...box(), images: [{ uri, bufferView: 0, mimeType: "image/png" }] }, "invalid");
+  rejects({ ...box(), images: [{ uri, mimeType: "image/jpeg" }] }, "invalid");
+});
+
 test("Quick Look checks embedded image dimensions and cumulative GPU texture cost", () => {
   const json = box();
   json.images = [{ uri: `data:image/png;base64,${pngHeader(1024, 1024).toString("base64")}` }];
@@ -383,6 +401,26 @@ test("Quick Look bounds GPU instancing and draw calls", () => {
   json.nodes = Array.from({ length: 513 }, () => ({ mesh: 0 }));
   json.scenes = [{ nodes: json.nodes.map((_, i) => i) }];
   rejects(json, "tooLarge");
+});
+
+test("instanced geometry accounts for each primitive's matrix buffer even with shared attributes", async () => {
+  const json = box();
+  const copies = 128;
+  json.extensionsUsed = ["EXT_mesh_gpu_instancing"];
+  json.accessors.push({ componentType: 5126, count: copies, type: "VEC3" });
+  json.meshes[0].primitives.push(structuredClone(json.meshes[0].primitives[0]));
+  const base = inspectGlb(glb(json)).geometryBytes;
+  json.nodes[0].extensions = { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } };
+  const payload = glb(json);
+  const parsed = await new GLTFLoader().parseAsync(payload, "");
+  const matrices = new Set();
+  parsed.scene.traverse((mesh) => { if (mesh.isInstancedMesh) matrices.add(mesh.instanceMatrix.array.buffer); });
+  assert.equal(matrices.size, 2);
+  const actual = base + [...matrices].reduce((sum, matrix) => sum + matrix.byteLength, 0);
+  assert.equal(inspectGlb(payload).geometryBytes, actual);
+  assertLimit(() => inspectGlb(payload, { ...LIMITS, geometry: actual - 1 }), "geometry", actual, actual - 1);
+  json.accessors[2].count = 0;
+  rejects(json, "invalid");
 });
 
 test("Quick Look rejects cyclic, multiply-parented and excessive-depth scene graphs", () => {
@@ -526,6 +564,53 @@ test("thumbnail errors retain the smaller profile and bridge the same detail con
   assert.equal(error.limit.limit, THUMBNAIL_LIMITS.textures);
 });
 
+test("thumbnail texture fallback rewrites the actual decoder input and preserves material factors", () => {
+  const json = texturedBox();
+  const color = [0.5, 0.2, 0.1, 0.8];
+  json.materials = [{ pbrMetallicRoughness: { baseColorFactor: color, baseColorTexture: { index: 0 } },
+    normalTexture: { index: 0 }, alphaMode: "BLEND", doubleSided: true,
+    extensions: { KHR_materials_clearcoat: { clearcoatTexture: { index: 0 } } } }];
+  json.meshes[0].primitives[0].material = 0;
+  json.extensionsRequired = ["KHR_mesh_quantization", "EXT_texture_webp"];
+  json.extensionsUsed = ["KHR_mesh_quantization", "EXT_texture_webp"];
+  const model = glb(json, new Uint8Array(168).fill(42));
+  const original = model.slice(0);
+  assert.equal(prepareThumbnailModel(model, false), "geometry");
+  const length = new DataView(model).getUint32(12, true);
+  const reduced = JSON.parse(new TextDecoder().decode(new Uint8Array(model, 20, length)));
+  assert.deepEqual(reduced.materials, [{ pbrMetallicRoughness: { baseColorFactor: color }, alphaMode: "BLEND", doubleSided: true }]);
+  assert.deepEqual(reduced.extensionsRequired, ["KHR_mesh_quantization"]);
+  assert.deepEqual(reduced.extensionsUsed, ["KHR_mesh_quantization"]);
+  for (const key of ["images", "textures", "samplers"]) assert.ok(!(key in reduced));
+  assert.deepEqual(new Uint8Array(model, 28 + length), new Uint8Array(original, 28 + length));
+  assert.equal(inspectGlb(model).textureBytes, 0);
+  assert.throws(() => inspectGlb(original), e => e.detail?.metric === "textures");
+});
+
+test("dense thumbnail retry is explicit, size-bounded and runs every guard again", () => {
+  const json = texturedBox(1, 32);
+  json.materials = [{ normalTexture: { index: 0 } }];
+  json.meshes[0].primitives[0].material = 0;
+  const normal = glb(json), original = normal.slice(0);
+  assert.equal(prepareThumbnailModel(normal, true), "full");
+  assert.deepEqual(normal, original);
+  json.accessors[1].count = 3_300_000;
+  assert.throws(() => prepareThumbnailModel(glb(json), false), e => e.detail?.metric === "triangles");
+  const dense = glb(json);
+  assert.equal(prepareThumbnailModel(dense, true), "geometry");
+  assert.equal(inspectGlb(dense, { ...LIMITS, triangles: 1_800_000 }).textureBytes, 0);
+  const large = structuredClone(json);
+  large.buffers[0].byteLength = 8 * 1024 * 1024;
+  assert.throws(() => prepareThumbnailModel(glb(large, new Uint8Array(8 * 1024 * 1024)), true), e => e.detail?.metric === "triangles");
+  const heavy = structuredClone(json);
+  heavy.accessors[0].count = 8_000_000;
+  assert.throws(() => prepareThumbnailModel(glb(heavy), true), e => e.detail?.metric === "geometry" && e.detail.limit === 96 * 1024 * 1024);
+  json.accessors[1].count = 5_400_003;
+  assert.throws(() => prepareThumbnailModel(glb(json), true), e => e.detail?.metric === "triangles" && e.detail.limit === 1_800_000);
+  json.images[0].uri = "https://example.invalid/image.png";
+  assert.throws(() => prepareThumbnailModel(glb(json), true), e => e.code === "externalResources");
+});
+
 test("file limits reject declared overflow before reading and never round it down to the cap", async () => {
   const { window, messages, elements } = webHarness("main", glb(box()), PREVIEW_LIMITS.file + 1);
   await window.trivorQuickLook.loadModel({ url: "http://preview.test/model.glb", name: "test.glb", requestId: "file-limit", locale: "zh-Hans" });
@@ -535,6 +620,42 @@ test("file limits reject declared overflow before reading and never round it dow
   assert.equal(error.limit.limit, PREVIEW_LIMITS.file);
   const text = elements.get("#status-detail").textContent;
   assert.ok(text.includes("128.01 MiB") && text.includes("上限 128 MiB"), text);
+});
+
+test("known-length preview streams consume chunks immediately and reject short or long bodies", async () => {
+  const bytes = new Uint8Array(glb(box()));
+  const stream = (length) => {
+    const block = new Uint8Array(11);
+    let at = 0;
+    let cancelled = false;
+    return {
+      ok: true, headers: { get: key => key === "content-length" ? String(length) : null },
+      body: { getReader() { return {
+        async read() {
+          if (at >= bytes.length) return { done: true };
+          const chunk = bytes.subarray(at, at + block.byteLength);
+          block.set(chunk);
+          at += chunk.byteLength;
+          return { done: false, value: block.subarray(0, chunk.byteLength) };
+        },
+        async cancel() { cancelled = true; },
+      }; } },
+      cancelled: () => cancelled,
+    };
+  };
+  const response = stream(bytes.length);
+  assert.deepEqual(new Uint8Array(await exports.readModelResponse(response, LIMITS)), bytes);
+  for (const length of [bytes.length + 1, bytes.length - 1]) {
+    const body = stream(length);
+    await assert.rejects(exports.readModelResponse(body, LIMITS), e => e.code === "invalid");
+    assert.equal(body.cancelled(), true);
+  }
+  const absent = new Response(bytes);
+  assert.deepEqual(new Uint8Array(await exports.readModelResponse(absent, LIMITS)), bytes);
+  const compressed = new Response(bytes, { headers: { "content-length": "11", "content-encoding": "gzip" } });
+  assert.deepEqual(new Uint8Array(await exports.readModelResponse(compressed, LIMITS)), bytes);
+  await assert.rejects(exports.readModelResponse(new Response(bytes), { ...LIMITS, file: bytes.length - 1 }),
+    e => e.code === "tooLarge" && e.detail?.actual === bytes.length);
 });
 
 test("native capacity snapshots accept known tiers, exact absolute bounds and GPU reductions", () => {

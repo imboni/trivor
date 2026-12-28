@@ -29,7 +29,20 @@ function fixture() {
     fov = 30; fovGoal = 30; _fieldOfView = "30deg";
     get src() { return this._src; }
     set src(value) { this._src = value; this.loaded = false; }
-    get updateComplete() { return Promise.resolve(true); }
+    availableAnimations = []; paused = true; timeScale = 1; duration = 0; currentTime = 0;
+    animationCrossfadeDuration = 300; _animationName; animationPending = false;
+    animationUpdates = 0; animationWaitAfter = Infinity; animationGate = null;
+    clipDuration = 4;
+    get animationName() { return this._animationName; }
+    set animationName(name) { this._animationName = name; this.animationPending = true; }
+    play() { this.paused = false; this.dispatchEvent(new Event("play")); }
+    pause() { this.paused = true; this.dispatchEvent(new Event("pause")); }
+    get updateComplete() {
+      if (!this.animationPending) return Promise.resolve(true);
+      this.animationPending = false;
+      const gate = ++this.animationUpdates >= this.animationWaitAfter ? this.animationGate : null;
+      return Promise.resolve(gate).then(() => { this.duration = this.clipDuration; return true; });
+    }
     getCameraOrbit() { return { ...this.orbit }; }
     getCameraTarget() { return { ...this.target }; }
     getFieldOfView() { return this.fov; }
@@ -44,6 +57,14 @@ function fixture() {
     async updateFraming() {}
     jumpCameraToGoal() { this.orbit = { ...this.goal }; this.target = { ...this.targetGoal }; this.fov = this.fovGoal; }
   }
+  const animationExports = {};
+  vm.runInNewContext(ts.transpileModule(readFileSync(new URL("../src/model-animation.ts", import.meta.url), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    exports: animationExports,
+    requestAnimationFrame: (fn) => frames.push(fn),
+    cancelAnimationFrame: (id) => { if (frames[id - 1]) frames[id - 1] = () => {}; },
+  });
   const source = readFileSync(new URL("../src/viewer.ts", import.meta.url), "utf8");
   const exports = {};
   vm.runInNewContext(ts.transpileModule(source, {
@@ -52,13 +73,14 @@ function fixture() {
     exports, AbortController, Error,
     require: (id) => {
       if (id === "@google/model-viewer") return {};
+      if (id === "./model-animation") return animationExports;
       if (id === "./model-scene-access") return { getModelScene: (mv) => ({
         dispose: () => { mv.disposed++; },
         adjustedFoV: (degrees) => 2 * Math.atan(Math.tan(degrees * Math.PI / 360) * 2) * 180 / Math.PI,
       }) };
       if (id === "./cutout-export") return { exportCutoutPng: (args) => capture(args) };
       if (id === "./model-appearance") return { resetModelAppearanceCache() {}, syncModelAppearance: (mv, opts) => effects.push([mv, "appearance", opts]) };
-      if (id === "./scene-guides") return { resetSceneGuideSyncCache() {}, syncSceneGuides: (mv, opts) => effects.push([mv, "guides", opts]) };
+      if (id === "./scene-guides") return { releaseSceneGuides() {}, syncSceneGuides: (mv, opts) => effects.push([mv, "guides", opts]) };
       if (id === "./viewport-framing") return { adjustCameraForViewportInsets() {} };
       throw new Error(`Unexpected module ${id}`);
     },
@@ -186,6 +208,33 @@ test("clearing before custom-element readiness prevents an obsolete load from st
   assert.equal(f.viewport.hasSavedCamera(), false);
 });
 
+test("late decoder events cannot complete or fail the next foreground load", async () => {
+  const f = fixture();
+  f.original.src = null;
+  f.viewport.setPresentationMode(true);
+  const first = f.viewport.load("old.glb");
+  await f.tick();
+  assert.equal(f.original.src, "old.glb");
+  const latest = f.viewport.load("new.glb");
+  await f.tick();
+  const current = f.viewport.element;
+  assert.notEqual(current, f.original);
+  assert.equal(current.src, "new.glb");
+  f.original.dispatchEvent(new Event("error"));
+  f.ready(f.original);
+  await f.settle(first);
+  assert.equal(current.loaded, false);
+  const stale = new Event("load");
+  stale.detail = { url: "old.glb" };
+  current.dispatchEvent(stale);
+  f.ready(current);
+  await f.settle(latest);
+  assert.ok(f.viewport.hasSavedCamera());
+  assert.equal(current.getAttribute("tone-mapping"), "aces");
+  assert.equal(current.getAttribute("exposure"), "1.08");
+  assert.equal(f.host.children.length, 1);
+});
+
 test("stopping refinement in the same turn does not start a decoder on the removed viewer", async () => {
   const f = fixture();
   const replacing = f.viewport.refine("obsolete-detail.glb");
@@ -208,4 +257,145 @@ test("a completed old Fit cannot change the cleared viewer's camera bounds", asy
   framed();
   await f.settle(fitting);
   assert.deepEqual([cleared.getAttribute("min-camera-orbit"), cleared.getAttribute("max-camera-orbit")], before);
+});
+
+
+test("animated detail replacement preserves live normalized timeline, playback and speed", async () => {
+  const f = fixture();
+  f.original.availableAnimations = ["motion"];
+  await f.viewport.animation.bind(f.original);
+  f.viewport.animation.setSpeed(2);
+  f.viewport.animation.seek(1);
+  f.viewport.animation.toggle();
+  const replacing = f.viewport.refine("animated-detail.glb");
+  await f.tick();
+  const incoming = f.viewers.at(-1);
+  incoming.availableAnimations = ["motion"];
+  incoming.clipDuration = 8;
+  f.ready(incoming);
+  assert.equal(await f.settle(replacing), true);
+  assert.equal(f.viewport.animation.state.name, "motion");
+  assert.equal(f.viewport.animation.state.currentTime, 2);
+  assert.equal(f.viewport.animation.state.speed, 2);
+  assert.equal(f.viewport.animation.state.paused, false);
+  assert.equal(f.original.paused, true);
+  f.viewport.clear();
+});
+
+test("cancelling while replacement animation selection is pending keeps the live controller", async () => {
+  const f = fixture();
+  f.original.availableAnimations = ["motion"];
+  await f.viewport.animation.bind(f.original);
+  f.viewport.animation.seek(1);
+  f.viewport.animation.toggle();
+  const replacing = f.viewport.refine("animated-detail.glb");
+  await f.tick();
+  const incoming = f.viewers.at(-1);
+  incoming.availableAnimations = ["motion"];
+  incoming.animationWaitAfter = 2; // Initial hidden load succeeds; restored clip selection stalls.
+  let release;
+  incoming.animationGate = new Promise((resolve) => { release = resolve; });
+  f.ready(incoming);
+  for (let i = 0; i < 100 && incoming.animationUpdates < 2; i++) await f.tick();
+  assert.equal(incoming.animationUpdates, 2);
+  assert.equal(f.viewport.animation.state.name, "motion");
+  f.viewport.cancelRefinement();
+  release();
+  assert.equal(await f.settle(replacing), false);
+  assert.equal(f.viewport.element, f.original);
+  assert.equal(f.viewport.animation.state.paused, false);
+  f.viewport.animation.seek(2);
+  assert.equal(f.original.currentTime, 2, "controls still own the visible model");
+  assert.equal(incoming.paused, true);
+  f.viewport.clear();
+});
+
+test("detail replacement retains camera input made while animation preparation is pending", async () => {
+  const f = fixture();
+  f.original.availableAnimations = ["motion"];
+  await f.viewport.animation.bind(f.original);
+  const replacing = f.viewport.refine("animated-detail.glb");
+  await f.tick();
+  const incoming = f.viewers.at(-1);
+  incoming.availableAnimations = ["motion"];
+  incoming.animationWaitAfter = 2;
+  let release;
+  incoming.animationGate = new Promise((resolve) => { release = resolve; });
+  f.ready(incoming);
+  for (let i = 0; i < 100 && incoming.animationUpdates < 2; i++) await f.tick();
+  assert.equal(incoming.animationUpdates, 2);
+  f.original.orbit = { theta: 2.7, phi: 0.5, radius: 6 };
+  f.original.target = { x: 3, y: -2, z: 1 };
+  f.original.fov = 24;
+  f.original.turntableRotation = 1.3;
+  f.viewport.setAutoRotate(true);
+  const latest = f.viewport.captureLiveCamera();
+  release();
+  assert.equal(await f.settle(replacing), true);
+  const actual = f.viewport.captureLiveCamera();
+  for (const key of Object.keys(latest)) close(actual[key], latest[key]);
+  assert.equal(f.viewport.isAutoRotateActive(), true);
+  f.viewport.clear();
+});
+
+test("detail replacement waits for a pending foreground clip switch and retains playback intent", async () => {
+  const f = fixture();
+  f.original.availableAnimations = ["motion", "other"];
+  await f.viewport.animation.bind(f.original);
+  f.viewport.animation.toggle();
+  const replacing = f.viewport.refine("animated-detail.glb");
+  await f.tick();
+  const incoming = f.viewers.at(-1);
+  incoming.availableAnimations = ["motion", "other"];
+  incoming.animationWaitAfter = 2;
+  let releaseIncoming;
+  incoming.animationGate = new Promise((resolve) => { releaseIncoming = resolve; });
+  f.ready(incoming);
+  for (let i = 0; i < 100 && incoming.animationUpdates < 2; i++) await f.tick();
+  assert.equal(incoming.animationUpdates, 2);
+  f.original.animationWaitAfter = 2;
+  let releaseSelection;
+  f.original.animationGate = new Promise((resolve) => { releaseSelection = resolve; });
+  const selecting = f.viewport.animation.select("other");
+  releaseIncoming();
+  for (let i = 0; i < 10; i++) await f.tick();
+  assert.equal(f.viewport.element, f.original, "do not commit a transient paused clip selection");
+  releaseSelection();
+  await selecting;
+  assert.equal(await f.settle(replacing), true);
+  assert.equal(f.viewport.animation.state.name, "other");
+  assert.equal(f.viewport.animation.state.paused, false);
+  assert.equal(f.viewport.animation.state.locked, false);
+  f.viewport.clear();
+});
+
+test("failed replacement animation preparation preserves foreground playback and controls", async () => {
+  const f = fixture();
+  f.original.availableAnimations = ["motion"];
+  await f.viewport.animation.bind(f.original);
+  f.viewport.animation.setSpeed(1.5);
+  f.viewport.animation.seek(2);
+  f.viewport.animation.toggle();
+  const replacing = f.viewport.refine("broken-animation.glb");
+  await f.tick();
+  const incoming = f.viewers.at(-1);
+  incoming.availableAnimations = ["motion"];
+  incoming.animationWaitAfter = 2;
+  let reject;
+  incoming.animationGate = new Promise((_, fail) => { reject = fail; });
+  f.ready(incoming);
+  for (let i = 0; i < 100 && incoming.animationUpdates < 2; i++) await f.tick();
+  assert.equal(incoming.animationUpdates, 2);
+  const rejected = assert.rejects(replacing, /animation update failed/);
+  reject(new Error("animation update failed"));
+  await f.settle(rejected);
+  assert.equal(f.viewport.element, f.original);
+  assert.equal(f.viewport.animation.state.paused, false);
+  assert.equal(f.viewport.animation.state.speed, 1.5);
+  assert.equal(f.viewport.animation.state.currentTime, 2);
+  assert.equal(f.host.children.length, 1);
+  f.viewport.animation.seek(3);
+  assert.equal(f.original.currentTime, 3);
+  assert.equal(incoming.paused, true);
+  f.viewport.clear();
 });

@@ -5,7 +5,7 @@ import WebKit
 final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
     private static let bundledResourceMaximumBytes = 64 * 1024 * 1024
     private let root: URL
-    private let document: PreviewDocument
+    private var document: PreviewDocument?
     private let delivery = PreviewTaskDelivery()
 
     init(root: URL, document: PreviewDocument) {
@@ -22,11 +22,12 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let root = self.root
-        let modelData = document.data
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result: Result<Data, Error> = Result {
+            // Only a model request needs the snapshot. Decoder and stylesheet
+            // reads should not extend its lifetime on worker queues.
+            let result: Result<Data?, Error> = Result {
                 switch try PreviewResource.resolve(url, root: root) {
-                case .model: return modelData
+                case .model: return nil
                 case .bundled(let file):
                     let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                     guard values.isRegularFile == true,
@@ -37,7 +38,12 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
-                case .success(let data):
+                case .success(let resource):
+                    guard let data = resource ?? self.document?.data else {
+                        self.delivery.fail(identifier) { urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist)) }
+                        return
+                    }
+                    let isModel = resource == nil
                     let headers = [
                         "Content-Type": PreviewResource.mimeType(for: url),
                         "Content-Length": String(data.count),
@@ -48,7 +54,12 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
                     self.delivery.send(identifier, data: data,
                         response: { urlSchemeTask.didReceive(response) },
                         receive: { urlSchemeTask.didReceive($0) },
-                        finish: { urlSchemeTask.didFinish() })
+                        finish: { [weak self] in
+                            // Each WebView receives its own one-shot snapshot.
+                            // The viewer uses a blob URL for subsequent loads.
+                            if isModel { self?.document = nil }
+                            urlSchemeTask.didFinish()
+                        })
                 case .failure:
                     self.delivery.fail(identifier) { urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist)) }
                 }
@@ -62,5 +73,6 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func cancelAll() {
         delivery.cancelAll()
+        document = nil
     }
 }

@@ -35,7 +35,11 @@ function visibleRect(el: Element | null): DOMRect | null {
   if (style.display === "none" || style.visibility === "hidden") return null;
   const rect = el.getBoundingClientRect();
   if (rect.width < 1 && rect.height < 1) return null;
-  return rect;
+  // The panels slide in using pixel translations. Frame against their resting
+  // edges even when Fit is requested halfway through an entrance transition.
+  if (!style.translate || style.translate === "none") return rect;
+  const [dx, dy = 0] = style.translate.split(" ").map(parseCssPx);
+  return new DOMRect(rect.x - dx, rect.y - dy, rect.width, rect.height);
 }
 
 function overlapsVertically(a: DOMRect, b: DOMRect): boolean {
@@ -72,6 +76,8 @@ export function measureViewportInsets(
     bottom = Math.max(bottom, Math.ceil(hostRect.bottom - rect.top + EDGE_PAD));
   };
 
+  extendBottom(visibleRect(shell.querySelector(".animation-panel:not([hidden])")));
+
   if (ctx.cinemaMode) {
     const cinemaRect = visibleRect(shell.querySelector(".cinema-controls"));
     if (cinemaRect) {
@@ -85,8 +91,6 @@ export function measureViewportInsets(
     getComputedStyle(document.documentElement).getPropertyValue("--content-top"),
   );
   top = Math.max(top, Math.ceil(contentTop + EDGE_PAD * 0.5));
-
-  extendLeft(visibleRect(shell.querySelector(".explorer-rail")));
 
   if (ctx.hasLibrary && !ctx.explorerCollapsed) {
     extendLeft(visibleRect(shell.querySelector(".explorer-drawer")));

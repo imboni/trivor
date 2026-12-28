@@ -1,15 +1,11 @@
-export async function copyPngToClipboard(bytes: Uint8Array): Promise<void> {
-  const copy = new Uint8Array(bytes);
-  const blob = new Blob([copy], { type: "image/png" });
+export async function copyPngToClipboard(bytes: Uint8Array | Promise<Uint8Array>): Promise<void> {
   if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
     throw new Error("clipboard_unavailable");
   }
+  // Begin the write within the user gesture even when WebGL readback is still pending.
+  const blob = Promise.resolve(bytes).then((data) => new Blob([new Uint8Array(data)], { type: "image/png" }));
+  void blob.catch(() => {}); // Some webviews reject the write before consuming the blob.
   await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-}
-
-export function ensurePngFilename(name: string): string {
-  const trimmed = name.trim() || "cutout.png";
-  return trimmed.toLowerCase().endsWith(".png") ? trimmed : `${trimmed}.png`;
 }
 
 export function pngObjectUrl(bytes: Uint8Array): string {

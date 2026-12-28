@@ -1,8 +1,6 @@
 //! Run meshoptimizer gltfpack to build a simplified EXT_meshopt preview GLB.
 
 use crate::cache;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -168,42 +166,23 @@ fn texture_limit(stats: &GltfQuickStats, budget: ViewerBudget) -> u32 {
 
 fn cache_path(
     source: &Path,
+    stats: &GltfQuickStats,
     level: ViewerDetail,
     cancelled: &AtomicBool,
 ) -> Result<PathBuf, LoadError> {
+    check_cancelled(source, cancelled)?;
     let tag = match level {
-        ViewerDetail::Detail => "detail-budget-v2-webp",
-        _ => "preview-budget-v2-webp",
+        ViewerDetail::Detail => "detail-budget-v3-webp",
+        _ => "preview-budget-v3-webp",
     };
-    let mut hasher = DefaultHasher::new();
-    tag.hash(&mut hasher);
-    let mut paths = match source
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "gltf" | "glb" => crate::gltf_inspect::external_paths_cancellable(source, cancelled)?,
-        _ => crate::cache::referenced_paths(source)?,
-    };
-    paths.insert(source.to_path_buf());
-    for path in paths {
-        path.hash(&mut hasher);
-        let metadata =
-            std::fs::metadata(&path).map_err(|e| crate::model_assets::io_error(&path, e))?;
-        metadata.len().hash(&mut hasher);
-        metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|t| t.as_nanos())
-            .hash(&mut hasher);
-    }
-    Ok(crate::viewer_cache_dir().join(format!("{tag}-{:016x}.glb", hasher.finish())))
+    let key = stats.cache_key(source, tag)?;
+    Ok(crate::viewer_cache_dir().join(format!("{key}.glb")))
 }
 
-pub(crate) fn validate_budget(path: &Path, level: ViewerDetail) -> Result<(), LoadError> {
+pub(crate) fn validate_budget(
+    path: &Path,
+    level: ViewerDetail,
+) -> Result<GltfQuickStats, LoadError> {
     if !cache::valid_glb(path) {
         return Err(crate::asset_uri::parse_error(
             path,
@@ -237,21 +216,22 @@ pub(crate) fn validate_budget(path: &Path, level: ViewerDetail) -> Result<(), Lo
         ));
     }
     // Output must be independent of the original directory.
-    if !crate::gltf_inspect::external_paths(path)?.is_empty() {
+    if !stats.external_paths.is_empty() {
         return Err(crate::asset_uri::parse_error(
             path,
             "MODEL_PREPARATION_EXTERNAL_ASSETS",
         ));
     }
-    Ok(())
+    Ok(stats)
 }
 
 pub(crate) fn cached_stage(
     source: &Path,
+    stats: &GltfQuickStats,
     level: ViewerDetail,
     cancelled: &AtomicBool,
 ) -> Result<Option<PathBuf>, LoadError> {
-    let path = cache_path(source, level, cancelled)?;
+    let path = cache_path(source, stats, level, cancelled)?;
     Ok(validate_budget(&path, level).is_ok().then_some(path))
 }
 
@@ -271,6 +251,7 @@ fn run_gltfpack(
     } else {
         (limits.triangles as f64 / stats.triangle_count as f64 * 0.95).min(1.0)
     };
+    let edge = texture_limit(stats, limits);
     let mut command = Command::new(&gltfpack);
     command
         .arg("-i")
@@ -278,15 +259,19 @@ fn run_gltfpack(
         .arg("-o")
         .arg(dest)
         // gltfpack 1.1's Basis encoder writes to hard-coded /tmp paths. Its
-        // WebP encoder works in memory and respects -tl without sandbox grants.
-        .args(["-c", "-tw", "-tj", "1", "-tl"])
-        .arg(texture_limit(stats, limits).to_string())
+        // WebP encoder works in memory. Use 16-bit UVs for tiled textures.
+        .args(["-c", "-vt", "16", "-tw", "-tj", "1", "-tl"])
+        .arg(edge.to_string())
         .arg("-si")
         .arg(format!("{ratio:.8}"))
         .arg("-sa");
     run_cancellable(&mut command, source, stats.file_size, cancelled)?;
-    validate_budget(dest, level)?;
-    let output = inspect_gltf_file(dest)?;
+    // gltfpack copies pre-encoded WebP images verbatim, ignoring -tl.
+    // Work only on its unpublished, simplified result, never the large source.
+    if stats.max_webp_edge > edge {
+        crate::gltf_textures::resize_webp_views(dest, edge, cancelled)?;
+    }
+    let output = validate_budget(dest, level)?;
     if stats.triangle_count > 0 && output.triangle_count == 0 {
         return Err(crate::asset_uri::parse_error(
             source,
@@ -306,9 +291,7 @@ pub(crate) fn run_cancellable(
     let child = crate::gltf_process::ManagedChild::spawn(
         command.stdout(Stdio::null()).stderr(Stdio::piped()),
     )
-    .map_err(|e| {
-        crate::asset_uri::parse_error(source, format!("GLTFPACK_PREVIEW_FAILED:{e}"))
-    })?;
+    .map_err(|e| crate::asset_uri::parse_error(source, format!("GLTFPACK_PREVIEW_FAILED:{e}")))?;
     // Always drain stderr so a verbose/erroring child cannot block on a full pipe.
     let stderr = child.take_stderr().expect("piped stderr");
     let reader = std::thread::spawn(move || {
@@ -373,7 +356,7 @@ pub(crate) fn optimize_stage_to_cache(
     }
     tracing::info!(path=%source.display(), meshes=stats.mesh_count, instances=stats.instance_count, draws=stats.draw_calls, ?level, "preparing budgeted viewer model");
     let _guard = preparation_lock(source, cancelled)?;
-    let dest = cache_path(source, level, cancelled)?;
+    let dest = cache_path(source, stats, level, cancelled)?;
     if validate_budget(&dest, level).is_err() {
         if let Some(progress) = progress {
             progress(0);
@@ -414,6 +397,7 @@ mod tests {
     fn total_texture_budget_scales_edge_with_image_count() {
         let mut stats = GltfQuickStats {
             file_size: 0,
+            external_paths: Default::default(),
             buffer_bytes: 0,
             mesh_count: 0,
             draw_calls: 0,
@@ -421,6 +405,9 @@ mod tests {
             triangle_count: 0,
             geometry_bytes: 0,
             texture_bytes: 0,
+            passthrough_texture_bytes: 0,
+            max_texture_edge: 0,
+            max_webp_edge: 0,
             image_count: 1,
             required_draco: false,
             texture_encoding_failed: false,
@@ -522,7 +509,13 @@ mod tests {
         std::fs::write(&source, r#"{"asset":{"version":"2.0"},"accessors":[{"type":"VEC3","count":9000000}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#).unwrap();
         let source = source.canonicalize().unwrap();
         let cancel = AtomicBool::new(false);
-        let dest = cache_path(&source, ViewerDetail::Detail, &cancel).unwrap();
+        let dest = cache_path(
+            &source,
+            &inspect_gltf_file(&source).unwrap(),
+            ViewerDetail::Detail,
+            &cancel,
+        )
+        .unwrap();
         let tiny = dir.0.join("cached.gltf");
         std::fs::write(&tiny, r#"{"asset":{"version":"2.0"}}"#).unwrap();
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -532,7 +525,13 @@ mod tests {
         assert_eq!(prepared.level, "detail");
         assert_eq!(prepared.next_level, None);
         assert_ne!(
-            cache_path(&source, ViewerDetail::Preview, &cancel).unwrap(),
+            cache_path(
+                &source,
+                &inspect_gltf_file(&source).unwrap(),
+                ViewerDetail::Preview,
+                &cancel
+            )
+            .unwrap(),
             dest
         );
         std::fs::write(
@@ -541,7 +540,13 @@ mod tests {
         )
         .unwrap();
         assert_ne!(
-            cache_path(&source, ViewerDetail::Detail, &cancel).unwrap(),
+            cache_path(
+                &source,
+                &inspect_gltf_file(&source).unwrap(),
+                ViewerDetail::Detail,
+                &cancel
+            )
+            .unwrap(),
             dest
         );
     }

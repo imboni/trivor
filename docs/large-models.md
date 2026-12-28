@@ -23,14 +23,18 @@ Preparation starts when any of these thresholds is exceeded, including compresse
 - 128 MiB of estimated decoded geometry or textures;
 - 512 scene draw calls or 10,000 instances.
 
-Each output is checked before its cache is published:
+When pre-encoded WebP or KTX2 textures alone occupy more than 64 MiB, the main viewer can preserve original textures and UVs by sharing the direct-load budget. Geometry and all textures combined must fit within 256 MiB, the longest texture edge must be at most 4096 pixels and all other thresholds must still pass.
 
-| Stage | Triangles | Geometry | Textures | Maximum texture edge | Draw calls |
+The inspector counts vertices and triangles across instances in the active scene, including GPU instances. Mesh and material counts refer to definitions in the source.
+
+The viewer checks each output before publishing it to the cache.
+
+| Stage | Triangles | Geometry | Textures | Target texture edge | Draw calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Geometry preview | 300,000 | 64 MiB | 64 MiB | 512 px | 1,024 |
 | Detailed preview | 2,000,000 | 256 MiB | 256 MiB | 1,024 px | 4,096 |
 
-Many textures reduce the per-image edge further. Budgets estimate decoded memory including mipmaps, not just compressed file size. Unknown dimensions never count as zero. Preview textures use WebP encoding in memory to avoid sandbox temporary-file failures. A Basis transcoder is also bundled for offline KTX2 inputs. Over-budget outputs stop refinement instead of sending the original multi-gigabyte asset directly to the viewport.
+Many textures reduce the target edge further. Budgets estimate decoded memory including mipmaps. Oversized WebP textures copied through by the converter are resized one at a time in the temporary preview. The source remains unchanged. KTX2 textures keep their original dimensions and use the bundled offline Basis transcoder. Unknown dimensions carry a conservative cost. If the output exceeds the memory budget, refinement stops and the current preview stays interactive.
 
 ## Limits
 

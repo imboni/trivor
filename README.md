@@ -18,20 +18,28 @@
 
 Trivor is a lightweight, native macOS application for inspecting **glTF** and **GLB** 3D assets. It combines a Rust backend for parsing and metadata with a WebGL viewport powered by [Google model-viewer](https://github.com/google/model-viewer).
 
-**Version 0.5.0** adds Finder GLB thumbnails and interactive **Space** previews, with four capacity tiers selected automatically for your Mac.
+## New in 0.6.0
+
+The redesigned workspace has translucent panels, compact controls and transitions that follow your Mac’s Reduce Motion setting.
+
+Use **Open** on the welcome screen to choose a model file or folder in one dialog. After loading a model, find **Open** in the upper-left toolbar. Drag models or folders onto the window to add them together. Press **⌘F** to search by name, format or folder. The history button shows up to 20 recently opened models in this session. The dock also has a wireframe view.
+
+Trivor now includes [GLB/glTF animation controls](docs/animation.md), [static PLY, FBX and DAE import](docs/static-import.md), [appearance controls, four-view PNGs and OBJ/STL export](docs/editing-and-export.md). Press **⌘⇧C** to copy the current view as a PNG. The viewer bundles its Draco decoder for offline use.
+
+[Finder previews and thumbnails](quick-look/README.md) can open embedded glTF and readable same-folder dependencies. Texture-heavy models may use a simplified thumbnail.
 
 ## Features
 
 | Area | Capabilities |
 |------|--------------|
 | **Viewport** | Orbit, zoom, fit visible area, reset to initial view; double-click to fit; cinema mode with auto-rotate |
-| **Library** | Open a file or folder; format badges; reveal in Finder |
+| **Library** | Open files and folders from one dialog, drag in multiple items, search and filter recent models |
 | **Inspector** | Vertex / triangle / mesh / material counts; bounding dimensions; material swatches |
 | **Scene aids** | Optional grid floor; model center and axis guides (off by default) |
-| **Cutout export** | Export a transparent-background PNG from the current view; preview, pan/zoom, then save via the native dialog |
-| **Model export** | Save the original model as a self-contained GLB or embedded glTF |
+| **Cutout export** | Preview, copy or save a PNG of the current frame, or save four orthographic views |
+| **Model export** | Save a self-contained GLB, embedded glTF, or static OBJ or STL geometry |
 | **System integration** | Native menu bar; Finder “Open with”; configurable keyboard shortcuts |
-| **Finder Quick Look** | GLB thumbnails and Space previews with orbit, zoom, fit and automatic hardware capacity selection; included in 0.5.0 |
+| **Finder Quick Look** | GLB and glTF thumbnails and Space previews with four automatic capacity tiers |
 | **Preferences** | Dark, light, or system appearance; English and Simplified Chinese UI |
 
 ## Requirements
@@ -40,9 +48,9 @@ Trivor is a lightweight, native macOS application for inspecting **glTF** and **
 |---|---|
 | **OS** | macOS 13 Ventura or later |
 | **Architecture** | Apple Silicon and Intel (universal build from releases) |
-| **Formats** | `.gltf` (JSON + sidecar `.bin` / textures) and `.glb` (single file) |
+| **Formats** | `.gltf` (JSON + sidecar resources), `.glb`, `.obj` and `.stl`, plus static mesh import for `.ply`, `.fbx` and `.dae`. |
 
-Version 0.5.0 was tested on macOS 27.2 (Apple Silicon). Local validation used SDK 27.0; release CI uses the macOS 15 runner's SDK, with the same macOS 13 minimum deployment target. Intel binaries are included in the universal build; this release does not claim runtime testing on Intel hardware or older macOS versions. See [test results and compatibility limits](tests/README.md).
+Version 0.6.0 was tested on macOS 27.3.1 (Apple Silicon). Local validation used SDK 27.0; release CI uses the macOS 15 runner's SDK, with the same macOS 13 minimum deployment target. Intel binaries are included in the universal build; this release does not claim runtime testing on Intel hardware or older macOS versions. See [test results and compatibility limits](tests/README.md).
 
 > **Note:** Keep `.gltf` sidecar files in the same folder. Large GLB/glTF models show a structure overview, then progressively finer previews, with cancellation. A roughly **2 GB** geometry fixture has been tested. These remain simplified previews; see [budgets and limits](docs/large-models.md).
 
@@ -62,36 +70,35 @@ Download the latest installation package from [GitHub Releases](https://github.c
 
 ### Open models
 
-- **File → Open…** (`⌘O`) — select a `.gltf` or `.glb` file.
-- **File → Open Folder…** (`⌘⇧O`) — scan a directory and list all supported models.
-- **Finder** — right-click a `.gltf`, `.glb`, or folder → **Open With → Trivor**.
+- **File → Open…** (`⌘O`) — choose a model or a folder to scan for supported models. Use `⇧⌘O` for a folder-only picker.
+- **Finder** — right-click a supported model or folder → **Open With → Trivor**.
 
 ### Finder Quick Look
 
-Included in **Trivor 0.5.0**. Install the complete app, select a `.glb` in Finder and press **Space**.
+Install the complete app, select a `.glb` or `.gltf` in Finder and press **Space**.
 Drag to orbit, scroll to zoom, and click **Fit**, press **F**, or double-click to
 restore the fitted view. If disabled, search System Settings for **Extensions**
-and enable **Trivor GLB Preview** and **Trivor GLB Thumbnail** under Quick Look.
+and enable **Trivor GLB & glTF Preview** and **Trivor GLB & glTF Thumbnail** under Quick Look.
 
-Finder also displays rendered GLB thumbnails, including textured Draco, meshopt
+Finder also displays GLB and glTF thumbnails, including textured Draco, meshopt
 and KTX2 models. Thumbnails use a fixed three-quarter view with a transparent
 background and are generated locally without opening the app window.
 
-Space previews support self-contained GLB 2.0 files with a file budget of **128–512 MiB**,
+Space previews support self-contained GLB 2.0 and glTF 2.0 with embedded or readable same-folder resources. File budgets range from **128–512 MiB**,
 selected automatically across four tiers using physical memory capacity, GPU
 recommendations and current thermal and memory-pressure conditions.
 Decoded geometry, textures, their combined size and scene complexity are also
 bounded. Limit messages identify the
 resource and estimated usage. Background thumbnails retain a lower 64 MiB file
 budget; see the [supported content and full budget table](quick-look/README.md#scope-and-limits).
-Larger models and external resources show guidance to open the main app, which
+Oversized models and inaccessible resources show guidance to open the main app, which
 retains progressive previews for models around 2 GB. Unsupported thumbnails use
 the system's fallback icon.
 
 ### Library
 
 - Select a model in the sidebar to load it in the viewport.
-- Hover a row for **Show in Finder** and **Remove from list**.
+- Hover a row to remove it or right-click for **Show in Finder**.
 - Right-click for **Refresh folder** or **Refresh library**.
 - **Clear list** removes all entries without deleting files on disk.
 
@@ -99,7 +106,9 @@ the system's fallback icon.
 
 - **File → Export GLB…** (`⌘⇧E`) saves a self-contained binary model.
 - **File → Export glTF (Embedded)…** saves one `.gltf` JSON file with buffers and textures embedded; no companion folder is needed.
-- Both exports support GLB, glTF, OBJ and STL sources. They use the original model rather than a simplified preview; scene tint and opacity are preview/cutout settings and do not alter the exported model.
+- **File → Export OBJ…** and **File → Export STL…** save [static geometry](docs/editing-and-export.md#mesh-export-limits) with face normals.
+- GLB and glTF exports support GLB, glTF, OBJ and STL sources. They use the original model rather than a simplified preview; scene tint and opacity are preview/cutout settings and do not alter the exported model.
+- [PLY, FBX and DAE](docs/static-import.md) export from the converted static mesh.
 - Embedded glTF uses base64 for binary resources, so it is usually larger than GLB. OBJ/STL exports retain the geometry and materials supported by their import conversion.
 
 ### Viewport
@@ -126,7 +135,7 @@ Open **Settings** (`⌘,`) to change language, appearance, keyboard shortcuts, v
 
 | Shortcut | Action |
 |----------|--------|
-| `⌘O` | Open file |
+| `⌘O` | Open a model or folder |
 | `⌘⇧O` | Open folder |
 | `⌘,` | Settings |
 | `Esc` | Close settings |
@@ -211,6 +220,7 @@ Trivor is built on open-source components. The table below lists **direct** depe
 |----------|----------------|---------|---------|
 | [Tauri](https://tauri.app/) 2 | Native macOS shell, IPC, bundling | MIT / Apache-2.0 | [tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
 | [@google/model-viewer](https://modelviewer.dev/) | 3D viewport web component | Apache-2.0 | [google/model-viewer](https://github.com/google/model-viewer) |
+| [Draco](https://github.com/google/draco) | Bundled offline glTF geometry decoder | Apache-2.0 | [License](public/decoders/basis/LICENSE) |
 | [Basis Universal](https://github.com/BinomialLLC/basis_universal) | Bundled offline KTX2 texture transcoder | Apache-2.0 | [License](public/decoders/basis/LICENSE) |
 | [Three.js](https://threejs.org/) | WebGL rendering (via model-viewer; scene grid and guides) | MIT | [mrdoob/three.js](https://github.com/mrdoob/three.js) |
 | [gltf](https://crates.io/crates/gltf) (Rust) | glTF / GLB parsing, inspection, and packing | MIT / Apache-2.0 | [gltf-rs/gltf](https://github.com/gltf-rs/gltf) |
@@ -242,7 +252,6 @@ Loaded at runtime for the web UI:
 |-------|----------------|---------|--------|
 | [Inter](https://rsms.me/inter/) | Primary UI typeface | OFL-1.1 | [rsms/inter](https://github.com/rsms/inter) |
 | [JetBrains Mono](https://www.jetbrains.com/lp/mono/) | Monospace labels and metrics | Apache-2.0 | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) |
-| [Noto Serif](https://fonts.google.com/noto/specimen/Noto+Serif) | Display typography | OFL-1.1 | [notofonts/latin-greek-cyrillic](https://github.com/notofonts/latin-greek-cyrillic) |
 | [Material Symbols Outlined](https://fonts.google.com/icons) | Icon font | Apache-2.0 | [google/material-design-icons](https://github.com/google/material-design-icons) |
 
 ### Format specification

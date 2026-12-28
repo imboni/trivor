@@ -3,8 +3,12 @@ import type { ColorPreset } from "./model-appearance";
 export type SceneGuideOptions = {
   previewGrid: boolean;
   showGuides: boolean;
+  wireframe: boolean;
   colorPreset: ColorPreset;
   modelOpacity: number;
+  hue: number;
+  saturation: number;
+  lightness: number;
 };
 
 const STORAGE_KEY = "trivor.scene.v3";
@@ -14,8 +18,12 @@ const LEGACY_V2_KEY = "trivor.scene.v2";
 const DEFAULTS: SceneGuideOptions = {
   previewGrid: true,
   showGuides: false,
+  wireframe: false,
   colorPreset: "original",
   modelOpacity: 1,
+  hue: 0,
+  saturation: 0,
+  lightness: 0,
 };
 
 export class SceneOptionsStore {
@@ -34,7 +42,7 @@ export class SceneOptionsStore {
     saveStored(this.options);
   }
 
-  toggle(key: "previewGrid" | "showGuides"): void {
+  toggle(key: "previewGrid" | "showGuides" | "wireframe"): void {
     this.set({ [key]: !this.options[key] });
   }
 
@@ -79,6 +87,7 @@ function readStoredRecord(key: string): Record<string, unknown> | null {
 function normalizeStored(parsed: Record<string, unknown>): Partial<SceneGuideOptions> {
   const out: Partial<SceneGuideOptions> = {};
   if (typeof parsed.previewGrid === "boolean") out.previewGrid = parsed.previewGrid;
+  if (typeof parsed.wireframe === "boolean") out.wireframe = parsed.wireframe;
   if (typeof parsed.showGuides === "boolean") {
     out.showGuides = parsed.showGuides;
   } else if (typeof parsed.showOrigin === "boolean" || typeof parsed.showAxes === "boolean") {
@@ -88,12 +97,21 @@ function normalizeStored(parsed: Record<string, unknown>): Partial<SceneGuideOpt
     parsed.colorPreset === "original" ||
     parsed.colorPreset === "clay" ||
     parsed.colorPreset === "warm" ||
-    parsed.colorPreset === "cool"
+    parsed.colorPreset === "cool" ||
+    parsed.colorPreset === "mono" ||
+    parsed.colorPreset === "contrast" ||
+    parsed.colorPreset === "vintage"
   ) {
     out.colorPreset = parsed.colorPreset;
   }
   if (typeof parsed.modelOpacity === "number" && Number.isFinite(parsed.modelOpacity)) {
     out.modelOpacity = Math.min(1, Math.max(0, parsed.modelOpacity));
+  }
+  for (const key of ["hue", "saturation", "lightness"] as const) {
+    const value = parsed[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    const limit = key === "hue" ? 180 : 100;
+    out[key] = Math.round(Math.max(-limit, Math.min(limit, value)));
   }
   return out;
 }

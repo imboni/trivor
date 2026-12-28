@@ -43,6 +43,12 @@ test("Quick Look refuses ambiguous build targets and unsafe plist substitutions"
 });
 
 test("the extension is embedded separately with read-only sandbox permissions", () => {
+  for (const file of ["Info.plist", "ThumbnailInfo.plist"]) {
+    const plist = readFileSync(new URL(`../quick-look/${file}`, import.meta.url), "utf8");
+    const types = plist.match(/<key>QLSupportedContentTypes<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1];
+    assert.deepEqual([...types.matchAll(/<string>([^<]+)<\/string>/g)].map(match => match[1]).sort(),
+      ["org.khronos.glb", "org.khronos.gltf"]);
+  }
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"));
   assert.equal(config.bundle.macOS.files["PlugIns/TrivorQuickLook.appex"], ".bundle/TrivorQuickLook.appex");
   assert.equal(config.bundle.macOS.files["PlugIns/TrivorThumbnail.appex"], ".bundle/TrivorThumbnail.appex");

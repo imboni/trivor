@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use crate::gltf_loader::inspect_gltf_summary;
-use crate::gltf_optimize::resolve_gltfpack;
+use crate::gltf_optimize::{check_cancelled, resolve_gltfpack};
 use crate::LoadError;
 use crate::ProgressFn;
 use trivor_core::SceneSummary;
@@ -33,15 +33,12 @@ fn import_failed_error(source: &Path, detail: &str) -> LoadError {
     }
 }
 
-fn run_gltfpack_import(source: &Path, dest: &Path) -> Result<(), LoadError> {
+fn run_gltfpack_import(
+    source: &Path,
+    dest: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), LoadError> {
     let gltfpack = resolve_gltfpack().ok_or_else(|| sidecar_missing_error(source))?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| LoadError::Io {
-            path: parent.to_path_buf(),
-            message: e.to_string(),
-        })?;
-    }
-
     let mut command = Command::new(&gltfpack);
     command
         .arg("-i")
@@ -50,11 +47,11 @@ fn run_gltfpack_import(source: &Path, dest: &Path) -> Result<(), LoadError> {
         .arg(dest)
         .arg("-cc")
         .arg("-noq");
-    crate::gltf_optimize::run_cancellable(&mut command, source, 0, &AtomicBool::new(false))
-        .map_err(|e| {
-            tracing::warn!(path = %source.display(), %e, "failed to run gltfpack import");
-            import_failed_error(source, "gltfpack")
-        })?;
+    if let Err(e) = crate::gltf_optimize::run_cancellable(&mut command, source, 0, cancelled) {
+        check_cancelled(source, cancelled)?;
+        tracing::warn!(path = %source.display(), %e, "failed to run gltfpack import");
+        return Err(import_failed_error(source, "gltfpack"));
+    }
 
     if cache::valid_glb(dest) {
         return Ok(());
@@ -67,49 +64,67 @@ fn run_gltfpack_import(source: &Path, dest: &Path) -> Result<(), LoadError> {
     Err(import_failed_error(source, "gltfpack"))
 }
 
-/// Convert OBJ to cached GLB via bundled gltfpack (full fidelity, no simplify).
-pub fn import_obj_to_cache(
+/// Reuse one OBJ/MTL scan for texture budgets, access checks and cache identity.
+pub(crate) fn legacy_viewer_cache(
     source: &Path,
+    cancelled: &AtomicBool,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<PathBuf, LoadError> {
     report_progress(progress, 5);
-    crate::ensure_model_assets_readable(source)?;
-    let cache_dir = crate::viewer_cache_dir();
-    std::fs::create_dir_all(&cache_dir).map_err(|e| LoadError::Io {
-        path: cache_dir.clone(),
-        message: e.to_string(),
-    })?;
-
-    let key = cache::cache_key(source, "imported-obj-v3")?;
-    let dest = cache_dir.join(format!("{key}.glb"));
-
-    if !cache::valid_glb(&dest) {
-        report_progress(progress, 20);
-        cache::write_atomic(&dest, |temp| run_gltfpack_import(source, temp))?;
+    let paths = crate::viewer_prepare::legacy_viewer_paths(source, cancelled)?;
+    let is_obj = source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"));
+    if is_obj {
+        for path in &paths {
+            check_cancelled(source, cancelled)?;
+            std::fs::File::open(path).map_err(|e| crate::model_assets::io_error(path, e))?;
+        }
     }
-    report_progress(progress, 100);
-    Ok(dest)
+    let tag = if is_obj {
+        "imported-obj-v3"
+    } else {
+        "imported-stl-v3"
+    };
+    let key = cache::cache_key_for_paths(paths.iter().map(PathBuf::as_path), tag)?;
+    import_to_cache(source, is_obj, key, cancelled, progress)
 }
 
-/// Convert STL to cached GLB (native writer, no external sidecar).
-pub fn import_stl_to_cache(
+/// Export may accept larger STL inputs under the native triangle budget.
+pub(crate) fn legacy_export_cache(source: &Path) -> Result<PathBuf, LoadError> {
+    let cancelled = AtomicBool::new(false);
+    if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("stl"))
+    {
+        let key = cache::cache_key_for_paths([source], "imported-stl-v3")?;
+        import_to_cache(source, false, key, &cancelled, None)
+    } else {
+        legacy_viewer_cache(source, &cancelled, None)
+    }
+}
+
+fn import_to_cache(
     source: &Path,
+    is_obj: bool,
+    key: String,
+    cancelled: &AtomicBool,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<PathBuf, LoadError> {
-    report_progress(progress, 5);
-    let cache_dir = crate::viewer_cache_dir();
-    std::fs::create_dir_all(&cache_dir).map_err(|e| LoadError::Io {
-        path: cache_dir.clone(),
-        message: e.to_string(),
-    })?;
-
-    let key = cache::cache_key(source, "imported-stl-v2")?;
-    let dest = cache_dir.join(format!("{key}.glb"));
-
+    let dest = crate::viewer_cache_dir().join(format!("{key}.glb"));
     if !cache::valid_glb(&dest) {
-        report_progress(progress, 25);
-        cache::write_atomic(&dest, |temp| stl_glb::write_stl_as_glb(source, temp))?;
+        report_progress(progress, if is_obj { 20 } else { 25 });
+        check_cancelled(source, cancelled)?;
+        cache::write_atomic(&dest, |temp| {
+            if is_obj {
+                run_gltfpack_import(source, temp, cancelled)?;
+            } else {
+                stl_glb::write_stl_as_glb(source, temp, cancelled)?;
+            }
+            check_cancelled(source, cancelled)
+        })?;
     }
+    check_cancelled(source, cancelled)?;
     report_progress(progress, 100);
     Ok(dest)
 }
@@ -118,6 +133,7 @@ pub fn import_stl_to_cache(
 pub fn load_imported_scene_summary(
     source: &Path,
     format: &str,
+    cancelled: &AtomicBool,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<SceneSummary, LoadError> {
     let source = source.canonicalize().map_err(|e| LoadError::Io {
@@ -126,8 +142,8 @@ pub fn load_imported_scene_summary(
     })?;
     let source = source.as_path();
     let glb = match format {
-        "obj" => import_obj_to_cache(source, progress)?,
-        "stl" => import_stl_to_cache(source, progress)?,
+        "obj" | "stl" => legacy_viewer_cache(source, cancelled, progress)?,
+        "ply" | "fbx" | "dae" => crate::converted_import::cached_glb(source)?,
         other => return Err(LoadError::UnsupportedFormat(other.into())),
     };
     let mut summary = inspect_gltf_summary(&glb, None)?;
@@ -146,6 +162,41 @@ pub fn load_imported_scene_summary(
 mod tests {
     use super::*;
     use crate::cache::tests::TempDir;
+
+    #[test]
+    fn cancellation_at_import_start_never_publishes_obj_or_stl_cache() {
+        let triangle = concat!(
+            "solid triangle\nfacet normal 0 0 1\nouter loop\n",
+            "vertex 0 0 0\nvertex 2 0 0\nvertex 0 3 0\n",
+            "endloop\nendfacet\nendsolid triangle\n",
+        );
+        for (ext, body) in [
+            ("obj", "v 0 0 0\nv 2 0 0\nv 0 3 0\nf 1 2 3\n"),
+            ("stl", triangle),
+        ] {
+            let dir = TempDir::new();
+            let source = dir.0.join(format!("triangle.{ext}"));
+            std::fs::write(&source, body).unwrap();
+            let key = cache::cache_key(&source, &format!("imported-{ext}-v3")).unwrap();
+            let cache = crate::viewer_cache_dir().join(format!("{key}.glb"));
+            let cancelled = AtomicBool::new(false);
+            let stop = |pct: u8| {
+                if pct >= 20 {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            let check = |e: LoadError| {
+                assert!(e.to_string().contains("MODEL_PREPARATION_CANCELLED"), "{e}");
+                assert!(!cache.exists(), "{ext}");
+            };
+            check(crate::prepare_viewer_model(&source, None, &cancelled, Some(&stop)).unwrap_err());
+            cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+            check(
+                crate::load_scene_summary_cancellable(&source, &cancelled, Some(&stop))
+                    .unwrap_err(),
+            );
+        }
+    }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -169,7 +220,7 @@ mod tests {
         let exported = crate::inspect_gltf_summary(&dest, None).unwrap();
         assert_eq!(exported.triangle_count, 1);
         assert_eq!((exported.bounds_w, exported.bounds_h), (2.0, 3.0));
-        let imported = import_obj_to_cache(&source, None).unwrap();
+        let imported = legacy_export_cache(&source.canonicalize().unwrap()).unwrap();
         std::fs::remove_file(imported).unwrap();
     }
 
@@ -191,7 +242,7 @@ mod tests {
             (summary.bounds_w, summary.bounds_h, summary.bounds_d),
             (2.0, 3.0, 0.0)
         );
-        let imported = import_stl_to_cache(&source, None).unwrap();
+        let imported = legacy_export_cache(&source.canonicalize().unwrap()).unwrap();
         assert!(cache::valid_glb(&imported));
         std::fs::remove_file(imported).unwrap();
     }

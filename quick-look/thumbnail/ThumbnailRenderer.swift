@@ -56,7 +56,13 @@ final class ThumbnailRenderer: NSObject, WKNavigationDelegate {
         if type == "boot" {
             guard !didBoot, let web = webView else { return }
             didBoot = true
-            let request: [String: Any] = ["url": "trivor-preview://bundle/model.glb", "name": "model.glb", "requestId": id, "size": pixels]
+            let budget: PreviewBudgetSnapshot
+            do { budget = try PreviewEnvironment.shared.budgetForNewRequest() }
+            catch { finish(.failure(error)); return }
+            // Only the small, texture-free retry may use the higher triangle
+            // ceiling. Never pass the interactive memory budgets to thumbnails.
+            let request: [String: Any] = ["url": "trivor-preview://bundle/model.glb", "name": "model.glb",
+                "requestId": id, "size": pixels, "allowDense": budget.tier != .standard]
             web.callAsyncJavaScript("window.trivorThumbnail.render(request)", arguments: ["request": request], in: nil, in: .page) { [weak self] result in
                 if case .failure = result { self?.finish(.failure(PreviewFailure.renderFailed)) }
             }

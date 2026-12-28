@@ -1,6 +1,8 @@
 //! Self-contained glTF / GLB packaging, preserving compressed buffers and extension metadata.
 
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -8,6 +10,8 @@ use gltf::binary::{Glb, Header};
 use serde_json::{json, Value};
 
 use crate::asset_uri::{parse_error, read_asset};
+use crate::export_guard::{identical_in_place, ProtectedSources};
+use crate::model_assets::io_error;
 use crate::LoadError;
 
 fn pad4(bytes: &mut Vec<u8>) {
@@ -30,7 +34,7 @@ fn check_glb_length(
                 .and_then(|bin_len| length.checked_add(bin_len)),
             None => Some(length),
         });
-    if length.is_none_or(|length| length > u32::MAX as usize) {
+    if length.map_or(true, |length| length > u32::MAX as usize) {
         return Err(parse_error(
             source,
             "packed GLB exceeds the 4 GiB format limit",
@@ -90,22 +94,79 @@ fn image_mime(image: &Value, uri: &str, bytes: &[u8], source: &Path) -> Result<S
     Ok(mime.to_string())
 }
 
-fn read_gltf_document(source: &Path) -> Result<(Value, Option<Vec<u8>>), LoadError> {
-    let bytes = std::fs::read(source).map_err(|e| LoadError::Io {
-        path: source.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    let (json_bytes, blob) = if bytes.starts_with(b"glTF") {
-        let glb = Glb::from_slice(&bytes).map_err(|e| parse_error(source, e.to_string()))?;
-        (glb.json.into_owned(), glb.bin.map(Cow::into_owned))
-    } else {
-        (bytes, None)
+/// Allocate the BIN chunk once, after validating its extent. gltf-rs 1.4's
+/// from_slice subtracts the header size before checking very short lengths.
+pub(crate) fn read_gltf_document(
+    source: &Path,
+    limits: Option<(usize, usize)>,
+) -> Result<(Value, Option<Vec<u8>>), LoadError> {
+    let mut file = File::open(source).map_err(|e| io_error(source, e))?;
+    let length = file.metadata().map_err(|e| io_error(source, e))?.len();
+    let (byte_limit, json_limit) = limits.unwrap_or((usize::MAX, usize::MAX));
+    if length > byte_limit as u64 {
+        return Err(parse_error(
+            source,
+            "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED",
+        ));
+    }
+    let glb = source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+    let read_bytes = |file: &mut File, len: usize| -> Result<Vec<u8>, LoadError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| parse_error(source, "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED"))?;
+        file.take(len as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_error(source, e))?;
+        if bytes.len() != len {
+            return Err(parse_error(source, "truncated model"));
+        }
+        Ok(bytes)
     };
+    let json_len = if glb {
+        let mut header = [0u8; 20];
+        file.read_exact(&mut header)
+            .map_err(|e| io_error(source, e))?;
+        let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        if &header[..8] != b"glTF\x02\0\0\0"
+            || u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64 != length
+            || &header[16..] != b"JSON"
+            || len % 4 != 0
+            || len as u64 + 20 > length
+        {
+            return Err(parse_error(source, "invalid GLB header or JSON extent"));
+        }
+        len
+    } else {
+        length as usize
+    };
+    if json_len > json_limit {
+        return Err(parse_error(
+            source,
+            "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED",
+        ));
+    }
+    let json_bytes = read_bytes(&mut file, json_len)?;
     let doc: Value =
         serde_json::from_slice(&json_bytes).map_err(|e| parse_error(source, e.to_string()))?;
+    drop(json_bytes);
     if doc["asset"]["version"].as_str() != Some("2.0") {
         return Err(parse_error(source, "expected glTF 2.0"));
     }
+    let blob = if glb && length > json_len as u64 + 20 {
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)
+            .map_err(|e| io_error(source, e))?;
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        if &header[4..] != b"BIN\0" || len % 4 != 0 || len as u64 + json_len as u64 + 28 != length {
+            return Err(parse_error(source, "invalid GLB BIN extent"));
+        }
+        Some(read_bytes(&mut file, len)?)
+    } else {
+        None
+    };
     Ok((doc, blob))
 }
 
@@ -151,8 +212,16 @@ fn virtual_meshopt_buffers(doc: &Value, has_blob: bool) -> Vec<bool> {
     candidates
 }
 
-pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
-    let (mut doc, blob) = read_gltf_document(source)?;
+#[cfg(test)]
+fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
+    packed_document(source)?
+        .to_vec()
+        .map_err(|e| parse_error(source, e.to_string()))
+}
+
+pub(crate) fn packed_document(source: &Path) -> Result<Glb<'static>, LoadError> {
+    let (mut doc, mut blob) = read_gltf_document(source, None)?;
+    validate_gltf_resources(&doc, source)?;
     let virtual_buffers = virtual_meshopt_buffers(&doc, blob.is_some());
     let mut bin = Vec::new();
     let mut mappings = Vec::new();
@@ -171,10 +240,11 @@ pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
             lengths.push(length);
             continue;
         }
-        let data = if let Some(uri) = buffer["uri"].as_str() {
+        let mut data = if let Some(uri) = buffer["uri"].as_str() {
             read_asset(source, uri)?
-        } else if index == 0 && blob.is_some() {
-            blob.as_ref().unwrap().clone()
+        } else if index == 0 {
+            blob.take()
+                .ok_or_else(|| parse_error(source, "buffer has no URI or GLB payload"))?
         } else {
             return Err(parse_error(source, "buffer has no URI or GLB payload"));
         };
@@ -184,7 +254,12 @@ pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
         pad4(&mut bin);
         mappings.push((0, bin.len()));
         lengths.push(length);
-        bin.extend_from_slice(&data[..length]);
+        if bin.is_empty() {
+            data.truncate(length);
+            bin = data;
+        } else {
+            bin.extend_from_slice(&data[..length]);
+        }
     }
     if let Some(views) = doc.get_mut("bufferViews").and_then(Value::as_array_mut) {
         for view in views {
@@ -197,7 +272,11 @@ pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
             }
         }
     }
-    let mut views = doc["bufferViews"].as_array().cloned().unwrap_or_default();
+    let mut views = doc
+        .get_mut("bufferViews")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
     if let Some(images) = doc.get_mut("images").and_then(Value::as_array_mut) {
         for image in images {
             let Some(uri) = image["uri"].as_str() else {
@@ -223,7 +302,15 @@ pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
     } else {
         doc.as_object_mut().unwrap().remove("buffers");
     }
-    let json = serde_json::to_vec(&doc).map_err(|e| parse_error(source, e.to_string()))?;
+    binary_document(source, &doc, bin)
+}
+
+pub(crate) fn binary_document(
+    source: &Path,
+    doc: &Value,
+    bin: Vec<u8>,
+) -> Result<Glb<'static>, LoadError> {
+    let json = serde_json::to_vec(doc).map_err(|e| parse_error(source, e.to_string()))?;
     // gltf-rs casts chunk/total lengths to u32 without checking for truncation.
     check_glb_length(json.len(), (!bin.is_empty()).then_some(bin.len()), source)?;
     let glb = Glb {
@@ -239,74 +326,108 @@ pub(crate) fn pack_gltf(source: &Path) -> Result<Vec<u8>, LoadError> {
             Some(Cow::Owned(bin))
         },
     };
-    glb.to_vec().map_err(|e| parse_error(source, e.to_string()))
+    Ok(glb)
 }
 
 fn original_gltf_source(source: &Path) -> Result<PathBuf, LoadError> {
-    let source = source.canonicalize().map_err(|e| LoadError::Io {
-        path: source.to_path_buf(),
-        message: e.to_string(),
-    })?;
     let ext = source
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "gltf" | "glb" => Ok(source),
-        "obj" => crate::gltf_import::import_obj_to_cache(&source, None),
-        "stl" => crate::gltf_import::import_stl_to_cache(&source, None),
+        "gltf" | "glb" => Ok(source.to_path_buf()),
+        "obj" | "stl" => crate::gltf_import::legacy_export_cache(source),
+        "ply" | "fbx" | "dae" => crate::converted_import::cached_glb(source),
         _ => Err(LoadError::UnsupportedFormat(ext)),
     }
 }
 
-fn write_export(dest: &Path, bytes: &[u8]) -> Result<(), LoadError> {
-    // NSSavePanel grants access to this file, not arbitrary siblings in its directory.
-    // Atomic cache writes remain appropriate inside the app's own cache container.
-    std::fs::write(dest, bytes).map_err(|e| LoadError::Io {
-        path: dest.to_path_buf(),
-        message: e.to_string(),
-    })
+enum EncodedModel {
+    Binary(Glb<'static>),
+    Embedded(Value),
+}
+
+impl EncodedModel {
+    fn write_to(&self, writer: impl Write) -> io::Result<()> {
+        let mut out = BufWriter::new(writer);
+        match self {
+            Self::Binary(glb) => glb.to_writer(&mut out).map_err(|e| match e {
+                gltf::Error::Io(err) => err,
+                other => io::Error::other(other),
+            })?,
+            Self::Embedded(doc) => serde_json::to_writer_pretty(&mut out, doc)?,
+        }
+        out.flush()
+    }
+}
+
+fn export_original(
+    source: &Path,
+    dest: &Path,
+    encode: fn(&Path) -> Result<EncodedModel, LoadError>,
+) -> Result<(), LoadError> {
+    let source = source.canonicalize().map_err(|e| io_error(source, e))?;
+    let sources = ProtectedSources::read(&source)?;
+    if dest.canonicalize().ok().as_ref() != Some(&source) {
+        sources.check(&source, dest)?;
+    }
+    let original = original_gltf_source(&source)?;
+    // Fully validate and assemble before opening the chosen output. Serialize
+    // directly from the document to avoid a second complete GLB or JSON buffer.
+    let model = encode(&original)?;
+    if identical_in_place(&source, dest, |writer| model.write_to(writer))? {
+        return Ok(());
+    }
+    sources.write_with(
+        &source,
+        (original != source).then_some(original.as_path()),
+        dest,
+        |file| model.write_to(file),
+    )
 }
 
 /// Export the original model, preserving geometry and compressed data without preview simplification.
 pub fn export_model_glb(source: &Path, dest: &Path) -> Result<(), LoadError> {
-    // Finish conversion before touching the chosen file, including in-place exports.
-    let bytes = pack_gltf(&original_gltf_source(source)?)?;
-    write_export(dest, &bytes)
+    export_original(source, dest, |source| {
+        packed_document(source).map(EncodedModel::Binary)
+    })
 }
 
 /// Export one glTF JSON file with embedded data, without creating external resource files.
 pub fn export_model_gltf(source: &Path, dest: &Path) -> Result<(), LoadError> {
-    let source = original_gltf_source(source)?;
-    let (mut doc, blob) = read_gltf_document(&source)?;
-    validate_gltf_resources(&doc, &source)?;
+    export_original(source, dest, embed_gltf)
+}
+
+fn embed_gltf(source: &Path) -> Result<EncodedModel, LoadError> {
+    let (mut doc, blob) = read_gltf_document(source, None)?;
+    validate_gltf_resources(&doc, source)?;
     let virtual_buffers = virtual_meshopt_buffers(&doc, blob.is_some());
     if let Some(buffers) = doc.get_mut("buffers") {
         let buffers = buffers
             .as_array_mut()
-            .ok_or_else(|| parse_error(&source, "buffers must be an array"))?;
+            .ok_or_else(|| parse_error(source, "buffers must be an array"))?;
         for (index, buffer) in buffers.iter_mut().enumerate() {
             let length = buffer["byteLength"]
                 .as_u64()
                 .and_then(|length| usize::try_from(length).ok())
                 .filter(|length| *length > 0)
-                .ok_or_else(|| parse_error(&source, "invalid buffer length"))?;
+                .ok_or_else(|| parse_error(source, "invalid buffer length"))?;
             let data = if let Some(uri) = buffer.get("uri") {
                 let uri = uri
                     .as_str()
-                    .ok_or_else(|| parse_error(&source, "buffer URI must be a string"))?;
-                Cow::Owned(read_asset(&source, uri)?)
-            } else if index == 0 && blob.is_some() {
-                Cow::Borrowed(blob.as_ref().unwrap().as_slice())
+                    .ok_or_else(|| parse_error(source, "buffer URI must be a string"))?;
+                Cow::Owned(read_asset(source, uri)?)
+            } else if let (0, Some(data)) = (index, blob.as_deref()) {
+                Cow::Borrowed(data)
             } else if virtual_buffers[index] {
                 // Keep decoded fallback lengths virtual, even for very large models.
                 continue;
             } else {
-                return Err(parse_error(&source, "buffer has no URI or GLB payload"));
+                return Err(parse_error(source, "buffer has no URI or GLB payload"));
             };
             if data.len() < length {
-                return Err(parse_error(&source, "buffer is shorter than byteLength"));
+                return Err(parse_error(source, "buffer is shorter than byteLength"));
             }
             buffer["uri"] = Value::String(data_uri("application/octet-stream", &data[..length]));
         }
@@ -316,26 +437,26 @@ pub fn export_model_gltf(source: &Path, dest: &Path) -> Result<(), LoadError> {
     if let Some(images) = doc.get_mut("images") {
         let images = images
             .as_array_mut()
-            .ok_or_else(|| parse_error(&source, "images must be an array"))?;
+            .ok_or_else(|| parse_error(source, "images must be an array"))?;
         for image in images {
             if let Some(uri) = image.get("uri") {
                 let uri = uri
                     .as_str()
-                    .ok_or_else(|| parse_error(&source, "image URI must be a string"))?;
-                let data = read_asset(&source, uri)?;
-                let mime = image_mime(image, uri, &data, &source)?;
+                    .ok_or_else(|| parse_error(source, "image URI must be a string"))?;
+                let data = read_asset(source, uri)?;
+                let mime = image_mime(image, uri, &data, source)?;
                 image["uri"] = Value::String(data_uri(&mime, &data));
             }
         }
     }
-    drop(blob);
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| parse_error(&source, e.to_string()))?;
-    drop(doc);
-    write_export(dest, &bytes)
+    Ok(EncodedModel::Embedded(doc))
 }
 
 fn data_uri(mime: &str, data: &[u8]) -> String {
     let mut uri = format!("data:{mime};base64,");
+    if let Some(encoded_len) = base64::encoded_len(data.len(), true) {
+        uri.reserve_exact(encoded_len);
+    }
     base64::engine::general_purpose::STANDARD.encode_string(data, &mut uri);
     uri
 }
@@ -353,6 +474,9 @@ fn validate_gltf_resources(doc: &Value, source: &Path) -> Result<(), LoadError> 
         .into_iter()
         .flatten()
         .map(|buffer| {
+            if buffer.get("uri").is_some_and(|uri| !uri.is_string()) {
+                return Err(parse_error(source, "buffer URI must be a string"));
+            }
             buffer["byteLength"]
                 .as_u64()
                 .filter(|length| *length > 0)

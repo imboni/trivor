@@ -5,14 +5,18 @@ import WebKit
 @MainActor
 final class NativeThumbnailTests {
     private let resources = Bundle.main.resourceURL!
-    private let output = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TrivorThumbnailNativeTests", isDirectory: true)
+    private let output: URL? = CommandLine.arguments.contains("--no-artifacts") ? nil :
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TrivorThumbnailNativeTests", isDirectory: true)
     private var checks: [[String: Any]] = []
     private var released: [WeakRenderer] = []
     private var inspectedRenderers = 0
     private var rendererWindowErrors: [String] = []
     private final class WeakRenderer { weak var value: ThumbnailRenderer?; init(_ value: ThumbnailRenderer) { self.value = value } }
     private func wait(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
-    private func document(_ name: String) throws -> PreviewDocument { try PreviewDocument.read(resources.appendingPathComponent("fixtures/\(name).glb")) }
+    private func document(_ name: String) throws -> PreviewDocument {
+        let file = name.hasSuffix(".gltf") ? name : "\(name).glb"
+        return try PreviewDocument.read(resources.appendingPathComponent("fixtures/\(file)"))
+    }
 
     private func render(_ name: String, pixels: Int) async throws -> CGImage {
         let document = try document(name)
@@ -43,8 +47,10 @@ final class NativeThumbnailTests {
 
     private func record(_ check: [String: Any]) throws {
         checks.append(check)
-        try writeThumbnailTestReport(["phase": "running", "checks": checks, "processID": ProcessInfo.processInfo.processIdentifier,
-            "system": ProcessInfo.processInfo.operatingSystemVersionString], to: output.appendingPathComponent("result.json"))
+        if let output {
+            try writeThumbnailTestReport(["phase": "running", "checks": checks, "processID": ProcessInfo.processInfo.processIdentifier,
+                "system": ProcessInfo.processInfo.operatingSystemVersionString], to: output.appendingPathComponent("result.json"))
+        }
         print("PASS \(check["name"] ?? "check")")
         fflush(stdout)
     }
@@ -81,17 +87,19 @@ final class NativeThumbnailTests {
 
     func run() async {
         do {
-            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-            for (name, size) in [("cube",64),("cube",512),("meshopt",128),("draco",256),("ktx2",256),("ktx2",1024)] {
+            if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
+            for (name, size) in [("cube",64),("cube",512),("meshopt",128),("draco",256),("ktx2",256),("ktx2",1024),
+                                 ("embedded.gltf",128),("compressed.gltf",256),("sidecar.gltf",256),("texture-budget",256)] {
                 let image = try await render(name, pixels: size)
                 releaseFinished()
                 var metrics = try thumbnailPixels(image, expectedSize: size)
                 metrics["name"] = "\(name)-\(size)"
-                try saveThumbnail(image, to: output.appendingPathComponent("\(name)-\(size).png"))
+                if let output { try saveThumbnail(image, to: output.appendingPathComponent("\(name)-\(size).png")) }
                 try record(metrics)
             }
             try await rejected("broken", code: .invalid)
             try await rejected("external", code: .externalResources)
+            try await rejected("missing.gltf", code: .missingSidecar)
             try await rejected("budget", code: .tooLarge)
             try await cancelled()
             for index in 0..<12 {
@@ -108,15 +116,21 @@ final class NativeThumbnailTests {
             // renderer view is attached to a window and none may become visible.
             let windows = NSApp.windows.map { ["class": String(describing: type(of: $0)), "visible": $0.isVisible, "title": $0.title] as [String: Any] }
             try thumbnailRequire(NSApp.windows.allSatisfy { !$0.isVisible }, "Windowless test unexpectedly displayed a window: \(windows)")
-            try writeThumbnailTestReport(["phase": "passed", "checks": checks, "visibleWindowCount": NSApp.windows.filter { $0.isVisible }.count, "appKitWindows": windows,
-                "system": ProcessInfo.processInfo.operatingSystemVersionString, "output": output.path], to: output.appendingPathComponent("result.json"))
-            print("PASS all \(checks.count) windowless thumbnail checks. Report: \(output.appendingPathComponent("result.json").path)")
+            if let output {
+                try writeThumbnailTestReport(["phase": "passed", "checks": checks, "visibleWindowCount": NSApp.windows.filter { $0.isVisible }.count, "appKitWindows": windows,
+                    "system": ProcessInfo.processInfo.operatingSystemVersionString, "output": output.path], to: output.appendingPathComponent("result.json"))
+                print("Report: \(output.appendingPathComponent("result.json").path)")
+            }
+            print("PASS all \(checks.count) windowless thumbnail checks.")
             fflush(stdout)
             exit(0)
         } catch {
             releaseFinished()
-            try? writeThumbnailTestReport(["phase": "failed", "checks": checks, "error": String(describing: error), "output": output.path], to: output.appendingPathComponent("result.json"))
-            print("FAIL \(error). Report: \(output.appendingPathComponent("result.json").path)")
+            if let output {
+                try? writeThumbnailTestReport(["phase": "failed", "checks": checks, "error": String(describing: error), "output": output.path], to: output.appendingPathComponent("result.json"))
+                print("Report: \(output.appendingPathComponent("result.json").path)")
+            }
+            print("FAIL \(error)")
             fflush(stdout)
             exit(1)
         }

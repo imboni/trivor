@@ -16,8 +16,7 @@ const globalScope = globalThis as typeof globalThis & {
 const cfg: ModelViewerGlobalConfig = globalScope.ModelViewerElement ?? {};
 
 cfg.meshoptDecoderLocation = "/decoders/meshopt/meshopt_decoder.js";
-cfg.dracoDecoderLocation ??=
-  "https://www.gstatic.com/draco/versioned/decoders/1.5.7/";
+cfg.dracoDecoderLocation = "/decoders/draco/";
 cfg.ktx2TranscoderLocation = "/decoders/basis/";
 
 globalScope.ModelViewerElement = cfg;

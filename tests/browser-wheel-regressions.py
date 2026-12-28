@@ -14,6 +14,7 @@ from pathlib import Path
 import tempfile
 
 from playwright.sync_api import sync_playwright
+from browser_test_support import close_test_browser
 
 spec = importlib.util.spec_from_file_location('browser_smoke', Path(__file__).with_name('browser-regressions.py'))
 smoke = importlib.util.module_from_spec(spec)
@@ -321,7 +322,7 @@ def main():
                     assert summary['settle_95_after_last_input_ms'] <= args.max_settle_ms, summary
             print('PASS wheel direction, response, settling and browser errors',flush=True)
         finally:
-            browser.close()
+            close_test_browser(p, browser)
 
 
 if __name__=='__main__':

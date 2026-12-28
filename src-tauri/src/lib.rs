@@ -1,12 +1,18 @@
+mod binary_ipc;
 mod chrome;
 mod commands;
+mod converted_import;
+mod cutout_batch;
 #[cfg(target_os = "macos")]
 mod macos_update;
 mod menu;
 #[cfg(target_os = "macos")]
 mod model_access;
 mod open_external;
+#[cfg(target_os = "macos")]
+mod open_panel;
 mod preparation_jobs;
+mod update_image;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -15,7 +21,7 @@ use tauri::{Manager, RunEvent};
 use trivor_core::{LocalePreference, ThemePreference};
 use trivor_loaders::{ensure_gltfpack_configured, set_gltfpack_dev_bundle, set_viewer_cache_dir};
 
-use open_external::{enqueue_external_open, FrontendReady, PendingOpens};
+use open_external::{enqueue_external_open, PendingOpens};
 
 pub struct AppState {
     pub locale: LocalePreference,
@@ -41,8 +47,7 @@ pub fn run() {
             locale: LocalePreference::System,
             theme: ThemePreference::System,
         }))
-        .manage(PendingOpens(Mutex::new(Vec::new())))
-        .manage(FrontendReady(Mutex::new(false)))
+        .manage(PendingOpens::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_ui_bundle,
             commands::set_locale,
@@ -54,10 +59,13 @@ pub fn run() {
             commands::open_model_dialog,
             commands::open_folder_dialog,
             commands::save_cutout_dialog,
+            cutout_batch::save_cutout_batch,
             commands::export_model_dialog,
             commands::scan_models_folder,
             commands::resolve_viewer_model_path,
             commands::prepare_viewer_model,
+            converted_import::read_static_import,
+            converted_import::store_static_import,
             commands::cancel_viewer_preparation,
             commands::load_model,
             commands::reveal_in_finder,
@@ -109,11 +117,12 @@ pub fn run() {
                 preparation_jobs::shutdown();
             }
             if let RunEvent::Opened { urls } = event {
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        enqueue_external_open(app, path);
-                    }
-                }
+                let paths = urls
+                    .into_iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect();
+                enqueue_external_open(app, paths);
             }
         });
 }

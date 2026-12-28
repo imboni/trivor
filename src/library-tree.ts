@@ -21,6 +21,8 @@ export type LibraryNode = LibraryModelNode | LibraryFolderNode;
 
 export type LibraryTreeOptions = {
   models: ModelListEntry[];
+  flat?: boolean;
+  emptyLabel?: string;
   roots: readonly string[];
   activePath: string | null;
   collapsedFolders: ReadonlySet<string>;
@@ -135,8 +137,11 @@ function insertModel(
     return;
   }
 
-  if (parts.length === 0) return;
-  const parentPath = parts.join("/");
+  if (parts.length === 0) {
+    virtualRoot.children.push({ kind: "model", entry, order });
+    return;
+  }
+  const parentPath = parentDirFromPath(entry.path)!;
   const parentName = parts[parts.length - 1]!;
   const folder = findOrCreateFolder(virtualRoot, parentPath, parentName, parentPath);
   folder.children.push({ kind: "model", entry, order });
@@ -226,13 +231,19 @@ function renderModelRow(node: LibraryModelNode, depth: number, opts: LibraryTree
   const active = m.path === opts.activePath;
   const fmt = formatModelFormat(m.format, opts.ui);
   const pillClass = m.format.toLowerCase() === "glb" ? "format-pill is-glb" : "format-pill";
+  const parent = opts.flat && parentDirFromPath(m.path);
   const size = m.file_size ? formatBytes(m.file_size, opts.ui) : "";
 
   return `
     <div class="model-row ${active ? "active" : ""}" style="--depth:${depth}">
-      <button type="button" class="model-row-main" data-action="select-model" data-model-path="${escapeAttr(m.path)}">
+      <button type="button" class="model-row-main" data-action="select-model" data-model-path="${escapeAttr(m.path)}" title="${escapeAttr(m.path)}">
+        <svg class="model-glyph" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m12 2 9 5v10l-9 5-9-5V7Z" fill="currentColor" fill-opacity=".09"/>
+          <path d="m3 7 9 5 9-5m-9 5v10M7.5 4.5l9 5" fill="none"/>
+        </svg>
         <span class="model-row-body">
           <span class="model-row-title">${escapeHtml(m.name)}</span>
+          ${parent ? `<span class="model-row-sub">${escapeHtml(basename(parent))}</span>` : ""}
           <span class="model-row-meta">
             <span class="${pillClass}">${escapeHtml(fmt)}</span>
             ${size ? `<span class="model-row-size">${escapeHtml(size)}</span>` : ""}
@@ -261,10 +272,13 @@ export function renderLibraryTree(opts: LibraryTreeOptions): string {
         <div class="rail-empty-icon" aria-hidden="true">
           <span class="material-symbols-outlined">inventory_2</span>
         </div>
-        <p>${escapeHtml(opts.ui.sidebar_empty)}</p>
+        <p>${escapeHtml(opts.emptyLabel ?? opts.ui.sidebar_empty)}</p>
       </div>`;
   }
 
+  if (opts.flat) {
+    return opts.models.map((entry, order) => renderModelRow({ kind: "model", entry, order }, 0, opts)).join("");
+  }
   const tree = buildLibraryTree(opts.models, opts.roots);
   return tree.children
     .map((child) =>

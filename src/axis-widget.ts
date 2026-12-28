@@ -27,6 +27,12 @@ export class AxisOrientationWidget {
   private rafId = 0;
   private active = false;
   private renderedAxes: string | null = null;
+  // Only the two linear transforms influence the axes. Ignore pan and zoom.
+  private readonly basis = new Float64Array(18);
+  private axisStyle?: Pick<ReturnType<typeof readSceneTheme>,
+    "axisWidgetX" | "axisWidgetY" | "axisWidgetZ" | "axisWidgetFront" | "axisWidgetBack">;
+  private readonly arms = new Map<string, { line: SVGLineElement; label: SVGTextElement }>();
+  private order = "";
 
   constructor(
     private readonly host: HTMLElement,
@@ -68,6 +74,9 @@ export class AxisOrientationWidget {
     if (this.renderedAxes === null) return;
     this.svg.replaceChildren();
     this.renderedAxes = null;
+    this.axisStyle = undefined;
+    this.arms.clear();
+    this.order = "";
   }
 
   private draw(): void {
@@ -77,13 +86,33 @@ export class AxisOrientationWidget {
       return;
     }
 
-    const theme = readSceneTheme();
-    const axes = projectModelAxes(mv, theme);
-    if (!axes) {
+    const scene = getModelScene(mv);
+    if (!scene) {
       this.clearDrawing();
       return;
     }
 
+    const theme = readSceneTheme();
+    const style = this.axisStyle;
+    scene.camera.updateWorldMatrix(true, false);
+    scene.target.updateWorldMatrix(true, false);
+    let changed = false;
+    for (let i = 0; i < 9; i++) {
+      const index = i + Math.floor(i / 3);
+      const camera = scene.camera.matrixWorld.elements[index];
+      const target = scene.target.matrixWorld.elements[index];
+      if (camera !== this.basis[i] || target !== this.basis[i + 9]) {
+        changed = true;
+        this.basis[i] = camera;
+        this.basis[i + 9] = target;
+      }
+    }
+    const sameStyle = style && style.axisWidgetX === theme.axisWidgetX &&
+      style.axisWidgetY === theme.axisWidgetY && style.axisWidgetZ === theme.axisWidgetZ &&
+      style.axisWidgetFront === theme.axisWidgetFront && style.axisWidgetBack === theme.axisWidgetBack;
+    if (!changed && sameStyle) return;
+    if (!sameStyle) this.axisStyle = { ...theme };
+    const axes = projectModelAxes(scene, theme);
     const sorted = axes.sort((a, b) => a.depth - b.depth).map((axis) => ({
       id: axis.id,
       color: axis.color,
@@ -97,62 +126,61 @@ export class AxisOrientationWidget {
     // the exact displayed values, including depth order and theme colors.
     const renderedAxes = JSON.stringify(sorted);
     if (renderedAxes === this.renderedAxes) return;
-    const frag = document.createDocumentFragment();
+    if (!this.arms.size) this.createDrawing();
+    const order = sorted.map((axis) => axis.id).join("");
+    for (const axis of sorted) {
+      const { line, label } = this.arms.get(axis.id)!;
+      line.setAttribute("x2", axis.x);
+      line.setAttribute("y2", axis.y);
+      line.setAttribute("stroke", axis.color);
+      line.setAttribute("opacity", axis.opacity);
+      label.setAttribute("x", axis.labelX);
+      label.setAttribute("y", axis.labelY);
+      label.setAttribute("fill", axis.color);
+      label.setAttribute("opacity", axis.opacity);
+      if (order !== this.order) {
+        this.svg.appendChild(line);
+        this.svg.appendChild(label);
+      }
+    }
+    this.order = order;
+    this.renderedAxes = renderedAxes;
+  }
 
+  private createDrawing(): void {
     const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
     ring.setAttribute("cx", "0");
     ring.setAttribute("cy", "0");
     ring.setAttribute("r", "30");
     ring.setAttribute("fill", "none");
     ring.setAttribute("class", "axis-widget-ring");
-    frag.appendChild(ring);
 
     const hub = document.createElementNS("http://www.w3.org/2000/svg", "circle");
     hub.setAttribute("cx", "0");
     hub.setAttribute("cy", "0");
     hub.setAttribute("r", "2.2");
     hub.setAttribute("class", "axis-widget-hub");
-    frag.appendChild(hub);
+    this.svg.replaceChildren(ring, hub);
 
-    for (const axis of sorted) {
+    for (const id of ["x", "y", "z"]) {
       const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
       line.setAttribute("x1", "0");
       line.setAttribute("y1", "0");
-      line.setAttribute("x2", axis.x);
-      line.setAttribute("y2", axis.y);
-      line.setAttribute("stroke", axis.color);
       line.setAttribute("stroke-width", "2.4");
       line.setAttribute("stroke-linecap", "round");
-      line.setAttribute("opacity", axis.opacity);
-      frag.appendChild(line);
 
       const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-      label.setAttribute("x", axis.labelX);
-      label.setAttribute("y", axis.labelY);
-      label.setAttribute("fill", axis.color);
-      label.setAttribute("opacity", axis.opacity);
       label.setAttribute("class", "axis-widget-label");
-      label.textContent = axis.id.toUpperCase();
-      frag.appendChild(label);
+      label.textContent = id.toUpperCase();
+      this.arms.set(id, { line, label });
     }
-
-    this.svg.replaceChildren(frag);
-    this.renderedAxes = renderedAxes;
   }
 }
 
 function projectModelAxes(
-  mv: ModelViewerLike,
+  modelScene: ModelScene,
   theme: ReturnType<typeof readSceneTheme>,
-): ProjectedAxis[] | null {
-  const modelScene = getModelScene(mv);
-  if (!modelScene) return null;
-
-  // Only these objects and their ancestors determine the orientation widget.
-  // Traversing target's descendants would update the entire model every frame.
-  modelScene.camera.updateWorldMatrix(true, false);
-  modelScene.target.updateWorldMatrix(true, false);
-
+): ProjectedAxis[] {
   const right = new Vector3();
   const up = new Vector3();
   const forward = new Vector3();

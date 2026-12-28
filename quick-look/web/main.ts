@@ -1,5 +1,5 @@
 import { ModelViewerElement } from "@google/model-viewer";
-import { inspectGlb, resolvePreviewBudget, PreviewError, type PreviewErrorCode, type PreviewLimitDetail, type PreviewLimitMetric, type PreviewLimits, type PreviewTier } from "./glb-guard";
+import { inspectGlb, readModelResponse, resolvePreviewBudget, PreviewError, type PreviewErrorCode, type PreviewLimitDetail, type PreviewLimitMetric, type PreviewTier } from "./glb-guard";
 import "./styles.css";
 
 interface ModelRequest { url: string; name: string; locale?: string; requestId: string; budget?: unknown; }
@@ -29,7 +29,7 @@ const text = {
     loading: "Preparing preview…", fit: "Fit", hint: "Drag to rotate · Scroll to zoom",
     model: "3D model", open: "Open this model in Trivor to continue.",
     tooLarge: "This model needs the full viewer",
-    invalid: "This GLB file could not be read",
+    invalid: "This GLB or glTF file could not be read",
     externalResources: "This model uses separate resources",
     unsupported: "This model needs the full viewer",
     renderFailed: "The preview could not be displayed",
@@ -38,7 +38,7 @@ const text = {
     loading: "正在准备预览…", fit: "适应", hint: "拖动旋转 · 滚动缩放",
     model: "三维模型", open: "请在 Trivor 中打开此模型以继续查看。",
     tooLarge: "此模型需要在完整查看器中打开",
-    invalid: "无法读取此 GLB 文件",
+    invalid: "无法读取此 GLB 或 glTF 文件",
     externalResources: "此模型包含外部资源",
     unsupported: "此模型需要在完整查看器中打开",
     renderFailed: "无法显示模型预览",
@@ -140,35 +140,6 @@ document.addEventListener("keydown", (event) => {
 });
 window.addEventListener("pagehide", dispose);
 
-async function fetchModel(url: URL, signal: AbortSignal, limits: PreviewLimits): Promise<ArrayBuffer> {
-  const response = await fetch(url.href, { signal });
-  if (!response.ok) throw new PreviewError("invalid");
-  const declared = Number(response.headers.get("content-length") ?? 0);
-  if (declared > limits.file) throw new PreviewError("tooLarge", Number.isSafeInteger(declared)
-    ? { metric: "file", actual: declared, limit: limits.file } : undefined);
-  if (!response.body) {
-    const data = await response.arrayBuffer();
-    if (data.byteLength > limits.file) throw new PreviewError("tooLarge", { metric: "file", actual: data.byteLength, limit: limits.file });
-    return data;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      bytes += next.value.byteLength;
-      if (bytes > limits.file) throw new PreviewError("tooLarge", { metric: "file", actual: bytes, limit: limits.file });
-      chunks.push(next.value);
-    }
-  } finally { await reader.cancel().catch(() => {}); }
-  const combined = new Uint8Array(bytes);
-  let at = 0;
-  for (const chunk of chunks) { combined.set(chunk, at); at += chunk.byteLength; }
-  return combined.buffer;
-}
-
 async function loadModel(request: ModelRequest): Promise<void> {
   const token = ++generation;
   release();
@@ -212,11 +183,11 @@ async function loadModel(request: ModelRequest): Promise<void> {
     const url = new URL(request.url);
     const base = new URL(document.baseURI);
     // Keep a same-origin HTTP route for the local browser regression server.
-    const native = url.protocol === "trivor-preview:" && url.hostname === "bundle" && url.pathname === "/model.glb";
+    const native = url.protocol === "trivor-preview:" && url.hostname === "bundle" && url.pathname === "/model.glb" && !url.port;
     const localTest = ["http:", "https:"].includes(base.protocol) && url.origin === base.origin;
     if ((!native && !localTest) || url.username || url.password || url.search || url.hash) throw new PreviewError("externalResources");
     abort = new AbortController();
-    const data = await fetchModel(url, abort.signal, limits);
+    const data = await readModelResponse(await fetch(url.href, { signal: abort.signal }), limits);
     if (token !== generation) return;
     inspectGlb(data, limits);
     const blob = new Blob([data], { type: "model/gltf-binary" });

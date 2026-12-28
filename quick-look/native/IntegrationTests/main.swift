@@ -21,10 +21,11 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
     private var output: URL!
     private var lastState: [String: Any] = [:]
     private var hardwareBudget: PreviewBudgetSnapshot?
+    private let automated = CommandLine.arguments.contains("--automated")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         output = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TrivorQuickLookIntegration", isDirectory: true)
-        try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        if !automated { try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
         let holder = NSViewController()
         holder.view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 700))
         holder.addChild(preview)
@@ -40,8 +41,13 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
         window.title = "Trivor Quick Look Integration"
         window.contentViewController = holder
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if automated {
+            window.setFrameTopLeftPoint(NSScreen.main?.visibleFrame.origin.applying(CGAffineTransform(translationX: 0, y: window.frame.height)) ?? .zero)
+            window.orderFrontRegardless()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         Task { await run() }
     }
 
@@ -74,6 +80,12 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
         } catch { return ["evaluationError": String(describing: error), "nativeStatus": nativeStatus, "url": web.url?.absoluteString ?? ""] }
     }
     private func write(_ phase: String) {
+        if automated {
+            status.stringValue = "\(phase) · \(checks.count) checks"
+            print("\(status.stringValue) · \(callbacks) callbacks")
+            fflush(stdout)
+            return
+        }
         var result: [String: Any] = ["phase": phase, "checks": checks, "observations": observations, "lastState": lastState,
             "callbacks": callbacks, "processID": ProcessInfo.processInfo.processIdentifier,
             "updatedAt": ISO8601DateFormatter().string(from: Date()),
@@ -87,7 +99,8 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
         status.stringValue = "\(phase) · \(checks.count) checks\n\(output.path)/result.json"
     }
     private func begin(_ name: String) {
-        let url = Bundle.main.resourceURL!.appendingPathComponent("fixtures/\(name).glb")
+        let file = name.hasSuffix(".gltf") ? name : "\(name).glb"
+        let url = Bundle.main.resourceURL!.appendingPathComponent("fixtures/\(file)")
         preview.preparePreviewOfFile(at: url) { [weak self] error in
             self?.callbacks += 1
             if let error { self?.observations.append(["completionError": String(describing: error), "fixture": name]) }
@@ -129,7 +142,7 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
             }
         }
         try require(colored > 100, "\(name): canvas had no model pixels")
-        try data.write(to: output.appendingPathComponent("\(name).png"))
+        if !automated { try data.write(to: output.appendingPathComponent("\(name).png")) }
         checks.append(["name": "render-\(name)", "passed": true, "coloredSamples": colored, "width": bitmap.pixelsWide, "height": bitmap.pixelsHigh])
         write("PASS render \(name)")
     }
@@ -253,7 +266,8 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
             window.collectionBehavior = collectionBehavior
         }
         do {
-            for name in ["cube", "meshopt", "draco", "ktx2"] {
+            let models = ["cube", "meshopt", "draco", "ktx2", "embedded.gltf", "compressed.gltf", "sidecar.gltf"]
+            for name in models {
                 begin(name)
                 if hardwareBudget == nil { hardwareBudget = preview.currentBudget }
                 let web = try await ready(name)
@@ -262,17 +276,21 @@ final class IntegrationApp: NSObject, NSApplicationDelegate {
             }
             try await errorFixture("broken", fragments: ["GLB"])
             try await errorFixture("external", fragments: ["外部", "external resources"])
+            try await errorFixture("missing.gltf", fragments: ["无法读取 glTF 引用的文件", "cannot read a glTF resource"])
             try await errorFixture("budget", fragments: ["几何", "geometry"], required: ["MiB", "Trivor"])
             for i in 0..<20 { begin(i % 2 == 0 ? "broken" : "cube") }
             begin("cube")
             let finalWeb = try await ready("replacement")
             try await checkPixels(finalWeb, name: "replacement")
-            try require(callbacks == 28, "Expected exactly one preparation callback for each of 28 requests, got \(callbacks)")
+            let expected = models.count + 4 + 21
+            try require(callbacks == expected, "Expected exactly one preparation callback for each of \(expected) requests, got \(callbacks)")
             checks.append(["name": "rapid-replacement-and-error-recovery", "passed": true, "requests": 21])
             try await pressureChecks()
-            try require(callbacks == 35, "Expected exactly one callback for each of 35 total requests, got \(callbacks)")
+            try require(callbacks == expected + 7, "Expected exactly one callback for each of \(expected + 7) total requests, got \(callbacks)")
             write("PASS — all native integration checks")
+            if automated { exit(0) }
         } catch {
+            if automated { print("FAIL \(error)"); exit(1) }
             checks.append(["name": "failure", "passed": false, "error": String(describing: error)])
             write("FAIL — inspect result.json")
         }
@@ -284,6 +302,6 @@ MainActor.assumeIsolated {
     let application = NSApplication.shared
     let delegate = IntegrationApp()
     application.delegate = delegate
-    application.setActivationPolicy(.regular)
+    application.setActivationPolicy(CommandLine.arguments.contains("--automated") ? .accessory : .regular)
     withExtendedLifetime(delegate) { application.run() }
 }

@@ -206,6 +206,7 @@ function modelAccessApp() {
   const state = { denied: true, nextId: 0 };
   const noop = () => {};
   const app = appMethods(["openPath", "loadFolder", "cancelModelPreparation", "stopRefinement", "refineModel", "handleModelProgress"], {
+    updateRecent: loadSource("library-filter").updateRecent,
     crypto: { randomUUID: () => `attempt-${++state.nextId}` },
     normalizeModelPath: async (path) => path,
     modelExtension: () => "gltf", isModelPath: () => true,
@@ -234,19 +235,209 @@ function modelAccessApp() {
   Object.assign(app, {
     ui: ui(), loadToken: 0, openRequestToken: 0, phase: "empty", activePath: null, summary: null,
     activeLoadRequest: null, refinementState: "idle", refinementNext: null,
-    models: [entry], summaryCache: new Map(), cinemaMode: false,
+    models: [entry], recentModels: [], summaryCache: new Map(), cinemaMode: false,
     paint: noop, syncLoadingProgress: noop, paintOverlay: noop, paintInspector: noop, paintRefinement: noop,
     syncFramingInsets: noop, saveInitialCameraForPath: noop,
     syncSceneGuidesAfterModelReady: noop, paintCinemaControls: noop,
     modelEntryFromPath: () => entry, tryUpsertModel: () => true,
     largeModelLoadHint: () => null, modelFileSizeForPath: () => 42,
     registerLibraryRoot: noop,
-    showToast: (message, kind) => toasts.push({ message, kind }), paintCutoutModeUi: noop, cutoutFrameGuide: { scheduleUpdate: noop },
+    showToast: (message, kind) => { toasts.push({ message, kind }); }, paintCutoutModeUi: noop, cutoutFrameGuide: { scheduleUpdate: noop },
     els: { inspectorBody: { dataset: {} } },
     viewport: { clear: noop, load: async () => {}, focus: noop, cancelRefinement: noop, refine: async () => true },
   });
   return { app, state, calls, cancelled, toasts, path, fresh };
 }
+
+test("loading progress never retreats across overlapping parse and pack events", () => {
+  const app = appMethods(["handleModelProgress", "syncLoadingProgress"], {});
+  Object.assign(app, {
+    phase: "loading", activeLoadRequest: "train", loadingStage: "parse",
+    loadPercent: 0, parseProgress: 0, packProgress: 0, paintOverlay() {},
+  });
+  const report = (stage, percent) => app.handleModelProgress(stage, { request_id: "train", percent });
+  report("parse", 90);
+  const parsed = app.loadPercent;
+  assert.ok(parsed > 0);
+  report("pack", 1);
+  assert.equal(app.loadPercent, parsed);
+  report("pack", 90);
+  const packed = app.loadPercent;
+  assert.ok(packed > parsed);
+  report("pack", 35);
+  report("parse", 100);
+  assert.equal(app.loadPercent, packed);
+  report("pack", 100);
+  assert.equal(app.loadPercent, 90);
+});
+
+test("Open guards against repeated clicks and stale or missing selections", async () => {
+  const opened = [], messages = [];
+  let dialogs = 0, resolveKind;
+  const app = appMethods(["pickModelOrFolder"], {
+    openModelDialog: () => { dialogs++; return "/models/folder.glb"; },
+    pathKind: () => new Promise(resolve => { resolveKind = resolve; }),
+  });
+  Object.assign(app, {
+    openRequestToken: 0, libraryGeneration: 0, dismissExplorerPopovers() {},
+    ui: { error_path_unavailable: "Unavailable" },
+    showToast: message => messages.push(message),
+    openPath: () => opened.push("file"), loadFolder: () => opened.push("folder"),
+  });
+  for (const counter of ["openRequestToken", "libraryGeneration"]) {
+    const pending = app.pickModelOrFolder();
+    await app.pickModelOrFolder();
+    app[counter]++;
+    resolveKind("file");
+    await pending;
+    assert.equal(app.dialogOpen, false);
+  }
+  assert.equal(dialogs, 2);
+  assert.deepEqual(opened, []);
+  for (const kind of ["missing", "directory"]) {
+    const pending = app.pickModelOrFolder();
+    await new Promise(resolve => setImmediate(resolve));
+    resolveKind(kind);
+    await pending;
+  }
+  assert.deepEqual(messages, ["Unavailable"]);
+  assert.deepEqual(opened, ["folder"]);
+});
+
+test("opening an extra file with a full library keeps the loaded model and camera", async () => {
+  const { app, path, calls } = modelAccessApp();
+  let skipped = 0;
+  app.activePath = path;
+  app.phase = "ready";
+  app.tryUpsertModel = () => false;
+  app.notifyLibraryLimit = n => { skipped += n; };
+  await app.openPath("/models/extra.glb", { addToList: true });
+  assert.equal(skipped, 1);
+  assert.equal(app.activePath, path);
+  assert.equal(app.phase, "ready");
+  assert.equal(calls.length, 0);
+});
+
+test("a late folder drop cannot replace a newer selection or repopulate a cleared library", async () => {
+  let finish;
+  const app = appMethods(["openDroppedPaths"], {
+    normalizeModelPath: async path => path,
+    pathKind: async () => "directory",
+    listModelsInFolder: () => new Promise(resolve => { finish = resolve; }),
+  });
+  Object.assign(app, {
+    libraryGeneration: 0, openRequestToken: 0, ui: ui(),
+    dismissExplorerPopovers: () => assert.fail("stale result"),
+  });
+  for (const key of ["libraryGeneration", "openRequestToken"]) {
+    const drop = app.openDroppedPaths(["/models"]);
+    await new Promise(resolve => setImmediate(resolve));
+    app[key]++;
+    finish([{ path: "/models/a.glb" }]);
+    await drop;
+  }
+});
+
+test("Finder batches deduplicate paths, skip missing files and open only the first usable model", async () => {
+  const opened = [];
+  const errors = [];
+  const app = appMethods(["openDroppedPaths", "tryUpsertModel"], {
+    normalizeModelPath: async path => path.replace("/alias/", "/models/"),
+    pathKind: async path => path === "/missing" ? "missing" : "file",
+    MAX_LIBRARY_MODELS: 20,
+  });
+  Object.assign(app, {
+    libraryGeneration: 0, openRequestToken: 0, models: [], ui: { error_path_unavailable: "missing" },
+    librarySearch: { value: "old" }, recentOnly: true,
+    modelEntryFromPath: path => ({ path }), dismissExplorerPopovers() {}, paintSidebar() {},
+    openPath: async path => opened.push(path), showToast: message => errors.push(message),
+  });
+  await app.openDroppedPaths(["/missing", "/models/a.glb", "/alias/a.glb", "/models/b.glb"]);
+  assert.deepEqual(app.models.map(entry => entry.path), ["/models/a.glb", "/models/b.glb"]);
+  assert.equal(app.recentOnly, false);
+  assert.equal(app.librarySearch.value, "");
+  await app.openDroppedPaths(["/missing"]);
+  assert.deepEqual(opened, ["/models/a.glb"]);
+  assert.deepEqual(errors, ["missing"]);
+});
+
+test("refresh keeps files added mid-scan and selects the neighbor of a removed active row", async () => {
+  let finish;
+  const selected = [];
+  const app = appMethods(["refreshLibrary", "tryUpsertModel", "selectAfterRemoval"], {
+    listModelsInFolder: () => new Promise(resolve => { finish = resolve; }),
+    isPathUnderDir: loadSource("library-path").isPathUnderDir, MAX_LIBRARY_MODELS: 20,
+  });
+  const [a, b, c, added] = ["a", "b", "c", "d"].map(id => ({ path: "/m/" + id + ".glb" }));
+  Object.assign(app, {
+    models: [a, b, c], recentModels: [b.path, a.path], activePath: b.path, libraryGeneration: 1,
+    summaryCache: new Map([[b.path, {}]]), cameraByPath: new Map([[b.path, {}]]),
+    libraryMenu: { hide() {} }, viewport: { clear() {} }, openPath: path => selected.push(path),
+    showToast: message => assert.fail(message),
+  });
+  const refresh = app.refreshLibrary(["/m"]);
+  app.tryUpsertModel(added);
+  finish([a, c]);
+  await refresh;
+  assert.deepEqual(app.models, [a, c, added]);
+  assert.deepEqual(app.recentModels, [a.path]);
+  assert.deepEqual(selected, [c.path]);
+  assert.equal(app.cameraByPath.size + app.summaryCache.size, 0);
+  assert.equal(app.libraryRefreshing, false);
+});
+
+test("removing a refining model resets the cache lock and refuses stale row clicks", async () => {
+  const { app, path, calls, cancelled } = modelAccessApp();
+  Object.assign(app, {
+    activeLoadRequest: "refining", refinementState: "preparing", refinementNext: "detail",
+    preparedLevel: "preview", refinementPercent: 45, models: [],
+  });
+  app.cancelModelPreparation();
+  assert.equal(app.refinementState, "idle");
+  assert.equal(app.refinementNext, null);
+  assert.equal(app.preparedLevel, null);
+  assert.equal(app.refinementPercent, 0);
+  assert.deepEqual(cancelled, ["refining"]);
+  await app.openPath(path);
+  assert.equal(calls.length, 0);
+  assert.equal(app.phase, "empty");
+});
+
+test("late metadata replaces old inspector values and refreshes the sidebar size", async () => {
+  const { app, path, state, fresh } = modelAccessApp();
+  let finish;
+  let paints = 0;
+  state.denied = false;
+  state.metadata = new Promise(resolve => { finish = resolve; });
+  app.summaryCache.set(path, { ...fresh, material_count: 7 });
+  app.paintSidebar = () => { paints++; };
+  await app.openPath(path);
+  assert.equal(app.phase, "ready");
+  assert.equal(app.summary, null);
+  finish({ ...fresh, file_size: 808 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.summary.material_count, 2);
+  assert.equal(app.models[0].file_size, 808);
+  assert.equal(paints, 1);
+});
+
+test("a size scan from before clearing the cache cannot restore stale bytes", async () => {
+  let finish;
+  const app = appMethods(["refreshViewerCacheSize", "performClearCache"], {
+    viewerCacheSize: () => new Promise(resolve => { finish = resolve; }),
+    clearViewerCache: async () => ({ bytes_cleared: 0 }),
+  });
+  Object.assign(app, {
+    cacheSizeRequest: 0, viewerCacheBytes: 123, ui: { clear_cache_empty: "empty" },
+    paintCacheSection() {}, showToast() {},
+  });
+  const scan = app.refreshViewerCacheSize();
+  await app.performClearCache();
+  finish(987);
+  await scan;
+  assert.equal(app.viewerCacheBytes, 0);
+  assert.equal(app.cacheClearing, false);
+});
 
 test("required Draco without a structure preview fails the initial open with a conversion suggestion", async () => {
   const { app, state, path } = modelAccessApp();
@@ -264,12 +455,14 @@ test("cancelled load keeps its localized error and reopening refreshes metadata 
   assert.equal(app.phase, "error");
   assert.equal(app.status, app.ui.error_model_access_cancelled);
   assert.equal(app.loadFailure.raw, "MODEL_ASSETS_ACCESS_CANCELLED");
+  assert.equal(app.recentModels.length, 0);
   app.summaryCache.set(path, { ...fresh, material_count: 1 });
   state.denied = false;
   await app.openPath(path);
   assert.equal(app.phase, "ready");
   assert.equal(app.summary.material_count, 2);
   assert.equal(app.loadFailure, null);
+  assert.deepEqual([...app.recentModels], [path]);
   assert.equal(calls[1].id, calls[2].id);
   assert.notEqual(calls[0].id, calls[1].id);
 });
@@ -407,10 +600,11 @@ function modelExportApp() {
   });
   Object.assign(app, {
     phase: "ready", activePath: "/模型/原始 chair.obj", modelExporting: false,
+    meshExportDialog: { open: false }, cutoutSettings: { open: false },
     viewerPath: "/cache/preview-v2-0.100-small.glb",
     ui: { ...ui(), cutout_no_model: "Open a model first.", export_model_exporting: "Exporting model…",
       export_model_saved: "Exported to {path}", export_model_failed: "Couldn't export the model." },
-    showToast: (message, kind) => toasts.push({ message, kind }),
+    showToast: (message, kind) => { toasts.push({ message, kind }); },
   });
   return { app, calls, toasts, state };
 }
@@ -587,4 +781,76 @@ test("all customizable actions reject the reserved native export binding", () =>
   assert.equal(store.setBinding("cutout_copy", { key: "k", meta: true, shift: true }), true);
   assert.equal(new ShortcutStore().match({ ...exportEvent, key: "K" }), "cutout_copy");
   assert.equal(store.match(exportEvent), "export_model");
+});
+
+test("STL export errors keep actionable localized copy and hide parser details", () => {
+  const { localizeBackendLoadError } = loadSource("load-failure");
+  for (const code of ["unsupported", "invalid", "limit", "empty"]) {
+    const messages = { [`stl_export_${code}`]: `Localized ${code}` };
+    for (const suffix of ["", ":private/path: malformed accessor"]) {
+      assert.equal(localizeBackendLoadError(`STL_EXPORT_${code.toUpperCase()}${suffix}`, messages), `Localized ${code}`);
+    }
+  }
+});
+
+test("OBJ errors and source protection reach localized UI without file paths", () => {
+  const { localizeBackendLoadError } = loadSource("load-failure");
+  assert.equal(localizeBackendLoadError("MODEL_EXPORT_PROTECTED", { model_export_protected: "Choose another file" }), "Choose another file");
+  assert.equal(localizeBackendLoadError("OBJ_EXPORT_EMPTY", { stl_export_empty: "Empty" }), "Empty");
+  for (const code of ["unsupported", "invalid", "limit"]) {
+    assert.equal(localizeBackendLoadError("OBJ_EXPORT_" + code.toUpperCase() + ":private info", { ["obj_export_" + code]: code }), code);
+  }
+});
+
+test("corrupt shortcuts cannot steal menu bindings or break key handling when storage is full", () => {
+  const { store } = shortcuts({
+    cutout_copy: [exportBinding], close_settings: [null], zoom_in: "1", open_file: [{ key: 12 }],
+  });
+  assert.equal(store.match(exportEvent), "export_model");
+  assert.equal(store.match({key:"Escape"}), "close_settings");
+  const { ShortcutStore } = loadSource("shortcuts", {
+    localStorage: {getItem(){throw Error("offline");}, setItem(){throw Error("quota");}, removeItem(){throw Error("quota");}},
+  });
+  const inMemory = new ShortcutStore();
+  assert.equal(inMemory.setBinding("cutout_copy", {key:"k", meta:true}), true);
+  assert.equal(inMemory.match({key:"k",metaKey:true}), "cutout_copy");
+  assert.doesNotThrow(() => inMemory.resetAll());
+});
+
+test("late directory scans cannot resurrect a cleared library or erase a loaded model on error", async () => {
+  let resolve;
+  const toasts = [];
+  const scan = new Promise(finish => {resolve = finish;});
+  let failed = false;
+  const app = appMethods(["loadFolder", "refreshFolder", "refreshLibrary"], {
+    listModelsInFolder: () => failed ? Promise.reject(new Error("denied")) : scan,
+  });
+  Object.assign(app, {
+    activePath: "active.glb", models: [{path:"active.glb"}], phase: "ready", libraryGeneration: 0,
+    libraryMenu: {hide() {}}, showToast: msg => toasts.push(msg),
+    syncModelsUnderDir: () => assert.fail("stale refresh"), registerLibraryRoot: () => assert.fail("stale root"),
+  });
+  const pending = [app.loadFolder("dir"), app.refreshFolder("dir")];
+  app.libraryGeneration++;
+  resolve([{path:"late.glb"}]);
+  await Promise.all(pending);
+  assert.equal(app.libraryRefreshing,false);
+  failed = true;
+  await app.loadFolder("unreadable");
+  assert.equal(app.phase,"ready");
+  assert.deepEqual(toasts,["denied"]);
+});
+
+test("removing a row after a refresh targets its path and preserves a newer selection", async () => {
+  const app = appMethods(["removeModelAnimated"], {});
+  Object.assign(app, {
+    recentModels:["removed.glb","keep.glb"], models: [{path:"removed.glb"},{path:"keep.glb"}],activePath:"removed.glb",libraryGeneration:0,
+    summaryCache:new Map(),cameraByPath:new Map(),findModelRow:()=>({remove(){}}),paint(){},
+    async animateListItemOut(){this.models.reverse();this.activePath="keep.glb";},
+  });
+  await app.removeModelAnimated("removed.glb");
+  assert.deepEqual(app.models,[{path:"keep.glb"}]);
+  assert.deepEqual(app.recentModels, ["keep.glb"]);
+  assert.equal(app.activePath,"keep.glb");
+  assert.equal(app.sidebarItemAnimating,false);
 });

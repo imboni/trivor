@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Changed
+
+- Open a model or folder from the same macOS dialog with **Open** or ⌘O. The redesigned workspace uses translucent panels, aligned window controls and motion that follows Reduce Motion settings. — 点击「打开」或按 ⌘O 即可在同一个系统窗口选择文件或文件夹。全新玻璃界面统一了工具栏与面板的边距，动效跟随系统「减弱动态效果」设置。
+
+### Added
+
+- Drop multiple files or folders, search the library with ⌘F, filter to recent models and inspect triangle wireframes — 支持多文件与文件夹拖放、⌘F 搜索、最近打开筛选与线框模式
+- [Static mesh import](https://github.com/imboni/trivor/blob/v0.6.0/docs/static-import.md) for PLY, FBX and DAE, including Finder file associations and cached local conversion — 主应用可从访达打开 PLY、FBX 和 DAE，支持静态网格本地转换与缓存
+- [Appearance and PNG export](https://github.com/imboni/trivor/blob/v0.6.0/docs/editing-and-export.md) with seven looks, HSL and opacity controls, crop presets, clipboard output and four fitted orthographic views — 新增七种外观、色相饱和度明度调节、透明度、抠图预设、复制 PNG 和四视图批量保存
+- Geometry-only OBJ export with face normals and protection for source dependencies — 支持导出带面法线的单文件 OBJ，保护源模型与依赖
+- [Finder glTF previews and thumbnails](https://github.com/imboni/trivor/blob/v0.6.0/quick-look/README.md) with embedded or accessible same-folder resources and a texture-free thumbnail fallback — 访达支持内嵌资源或可访问同目录依赖的 glTF，部分超限模型可生成简化缩略图
+- [Binary STL export](https://github.com/imboni/trivor/blob/v0.6.0/docs/stl-export.md) from original GLB/glTF, OBJ and STL geometry, with explicit unit scaling, format-loss notice, scene transforms and source-file protection — 新增原始静态网格 STL 导出，支持单位换算提示、场景变换和源文件保护；压缩、蒙皮及变形等未支持几何会明确拒绝
+- Main-app GLB/glTF animation controls: clip selection, play/pause, scrubbing and 0.25×–2× speed; matching animations retain relative progress during preview refinement — 新增主应用模型动画控制，支持片段、播放/暂停、进度与倍速；细化时保留同名动画的相对进度
+- Transparent PNG capture freezes the selected animation frame and restores playback afterward; crop guides refresh on paused frames — 抠图导出冻结所选动画帧，完成后恢复播放；暂停或拖动后更新裁切框
+
+### Fixed
+
+- Count vertices and triangles across active scene instances in the inspector, including GPU instances — 检查器按当前场景中的实例合计顶点和三角面，包含 GPU 实例
+- Open Finder selections as a batch, ignore stale loads and restore cache controls after removing a refining model — 修复访达多选重复加载、旧请求抢占视图和细化时移除模型导致清缓存按钮不可用的问题
+- Preserve original UVs on small models with large WebP textures, resize oversized WebP previews and keep packed GLB dependencies local — 小模型在预算内保留原始贴图与 UV，大模型按档位缩放过大的 WebP 贴图，带外部资源的 GLB 自动打包
+- Handle mixed-depth PLY colors and alpha, indented FBX files and COLLADA accessor offsets — 修复 PLY 混合色深及透明度、FBX 空格缩进和 DAE 数据偏移的兼容问题
+- Reuse orientation graphics and release only viewer-owned guides when swapping scenes — 复用方向轴图形，切换场景时仅释放应用创建的辅助对象
+- Reduce Quick Look data copies, account for instanced geometry and cancel pending thumbnail reads under critical memory pressure — 减少访达预览数据复制，计入实例几何开销，内存严重不足时取消排队的缩略图读取
+- Bundle the main viewer’s Draco decoder for offline previews and remove the external decoder origin — 主应用离线解码 Draco，移除对远端解码地址的依赖
+- Correct intermittent red/blue bands in high-resolution WebKit PNGs and fit moving parts to their current animation frame — 修复高分辨率 PNG 局部红蓝反转以及四视图按初始姿势取景造成的裁切
+- Validate PNG data before saving, preserve source files and their aliases, and avoid overwriting earlier view sets — 校验完整 PNG，保护源文件及其链接，四视图重名时创建新目录
+- Keep folder scans and update checks responsive, reject incomplete update images and ignore stale library operations — 文件夹扫描与更新检查转入后台，拒绝不完整的更新镜像，防止旧请求覆盖模型库
+- Progressive refinement preserves camera movements made while animations prepare, waits for clip selection to settle, and reconnects crop-guide camera events — 修复细化过程中视角回退、动画片段切换状态丢失，以及细化后裁切框不再跟随相机的问题
+- OBJ material discovery checks size and work budgets before unbounded reads, avoids repeated material scans, and STL export rechecks source dependencies before writing — 补齐 OBJ 材质扫描的资源限制，避免重复扫描，并在 STL 写入前复查源文件及依赖变化
+- Browser regressions run serially with recorded exit codes and bounded cleanup; development watching and dependency scanning exclude generated app bundles — 浏览器回归增加串行运行、真实退出码和限时清理，开发监听及依赖扫描排除打包产物
+
 ## [0.5.0] - 2026-10-28
 
 ### Added
@@ -194,7 +227,8 @@ First public release for **macOS 13+** — 面向 macOS 13+ 的首个公开发�
 - Initial Tauri 2 shell for viewing glTF and GLB models
 - Library sidebar, 3D viewport, inspector, themes, and bilingual UI
 
-[Unreleased]: https://github.com/imboni/trivor/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/imboni/trivor/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/imboni/trivor/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/imboni/trivor/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/imboni/trivor/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/imboni/trivor/compare/v0.3.0...v0.4.0

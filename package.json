@@ -1,6 +1,6 @@
 {
   "name": "trivor",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A lightweight 3D model viewer, available for macOS.",
   "license": "MIT",
   "repository": {
@@ -14,6 +14,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "test": "node --test tests/*.test.mjs tests/*.test.cjs",
+    "test:browser": "python3 scripts/test-browser.py",
+    "test:browser:unit": "python3 tests/browser-support.test.py",
     "test:quicklook:native": "node scripts/test-quicklook-native.mjs",
     "test:thumbnail:native": "node scripts/test-thumbnail-native.mjs",
     "test:thumbnail:queue": "node scripts/test-thumbnail-queue.mjs",
@@ -28,7 +30,6 @@
     "@fontsource-variable/material-symbols-outlined": "^5.2.45",
     "@fontsource/inter": "^5.2.8",
     "@fontsource/jetbrains-mono": "^5.2.8",
-    "@fontsource/noto-serif": "^5.2.9",
     "@google/model-viewer": "^4.1.0",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-opener": "^2.5.4",

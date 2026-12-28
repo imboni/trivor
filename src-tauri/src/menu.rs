@@ -1,4 +1,6 @@
-use tauri::menu::{AboutMetadata, MenuBuilder, MenuEvent, MenuItem, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{
+    AboutMetadata, MenuBuilder, MenuEvent, MenuItem, PredefinedMenuItem, SubmenuBuilder,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 use trivor_i18n::{I18n, MessageKey};
@@ -12,9 +14,10 @@ struct MenuText {
     view: String,
     help: String,
     open: String,
-    open_folder: String,
     export_model: String,
     export_model_gltf: String,
+    export_model_stl: String,
+    export_model_obj: String,
     fit: String,
     settings: String,
     check_updates: String,
@@ -28,7 +31,9 @@ struct MenuText {
 
 fn menu_texts(app: &AppHandle) -> tauri::Result<MenuText> {
     let state = app.state::<std::sync::Mutex<AppState>>();
-    let guard = state.lock().map_err(|_| tauri::Error::FailedToReceiveMessage)?;
+    let guard = state
+        .lock()
+        .map_err(|_| tauri::Error::FailedToReceiveMessage)?;
     let i18n = I18n::new(guard.locale);
     let s = |k: MessageKey| i18n.t(k).to_string();
     Ok(MenuText {
@@ -38,9 +43,10 @@ fn menu_texts(app: &AppHandle) -> tauri::Result<MenuText> {
         view: s(MessageKey::MenuView),
         help: s(MessageKey::MenuHelp),
         open: s(MessageKey::MenuOpen),
-        open_folder: s(MessageKey::MenuOpenFolder),
         export_model: s(MessageKey::MenuExportModel),
         export_model_gltf: s(MessageKey::MenuExportModelGltf),
+        export_model_stl: s(MessageKey::MenuExportModelStl),
+        export_model_obj: s(MessageKey::MenuExportModelObj),
         fit: s(MessageKey::MenuFit),
         settings: s(MessageKey::Settings),
         check_updates: s(MessageKey::MenuCheckUpdates),
@@ -85,13 +91,6 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         )?)
         .item(&MenuItem::with_id(
             app,
-            "open-folder",
-            &t.open_folder,
-            true,
-            Some("CmdOrCtrl+Shift+O"),
-        )?)
-        .item(&MenuItem::with_id(
-            app,
             "export-model",
             &t.export_model,
             true,
@@ -101,6 +100,20 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             app,
             "export-model-gltf",
             &t.export_model_gltf,
+            true,
+            None::<&str>,
+        )?)
+        .item(&MenuItem::with_id(
+            app,
+            "export-model-stl",
+            &t.export_model_stl,
+            true,
+            None::<&str>,
+        )?)
+        .item(&MenuItem::with_id(
+            app,
+            "export-model-obj",
+            &t.export_model_obj,
             true,
             None::<&str>,
         )?)
@@ -137,7 +150,13 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             Some("CmdOrCtrl+R"),
         )?)
         .separator()
-        .item(&MenuItem::with_id(app, "fit-view", &t.fit, true, Some("CmdOrCtrl+0"))?)
+        .item(&MenuItem::with_id(
+            app,
+            "fit-view",
+            &t.fit,
+            true,
+            Some("CmdOrCtrl+0"),
+        )?)
         .build()?;
 
     let no_shortcut: Option<&str> = None;

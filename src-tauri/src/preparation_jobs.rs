@@ -64,7 +64,7 @@ pub(crate) fn acquire_operation(
     operations().lock(cancelled).map_err(str::to_owned)
 }
 
-/// Cache clearing runs on the main thread, so it must never wait for a worker.
+/// A clear request must never queue behind preparation and remove a fresh preview.
 pub(crate) fn try_operation() -> Option<MutexGuard<'static, ()>> {
     operations().try_lock()
 }
@@ -86,7 +86,8 @@ impl PreparationJobs {
         // Starting another model must not leave a multi-gigabyte conversion running.
         self.cancel_all();
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.requests.push_back((id.to_owned(), Arc::clone(&cancelled)));
+        self.requests
+            .push_back((id.to_owned(), Arc::clone(&cancelled)));
         while self.requests.len() > 128 {
             self.requests.pop_front();
         }
@@ -98,7 +99,8 @@ impl PreparationJobs {
             cancelled.store(true, Ordering::Relaxed);
         } else {
             // A cancellation may arrive before the worker has started its first phase.
-            self.requests.push_back((id.to_owned(), Arc::new(AtomicBool::new(true))));
+            self.requests
+                .push_back((id.to_owned(), Arc::new(AtomicBool::new(true))));
             while self.requests.len() > 128 {
                 self.requests.pop_front();
             }
@@ -123,7 +125,10 @@ fn jobs() -> &'static Mutex<PreparationJobs> {
 }
 
 pub(crate) fn register(id: &str) -> Arc<AtomicBool> {
-    jobs().lock().unwrap_or_else(|e| e.into_inner()).register(id)
+    jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register(id)
 }
 
 pub(crate) fn cancel(id: &str) {
@@ -131,7 +136,10 @@ pub(crate) fn cancel(id: &str) {
 }
 
 pub(crate) fn cancel_all() {
-    jobs().lock().unwrap_or_else(|e| e.into_inner()).cancel_all();
+    jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel_all();
 }
 
 pub(crate) fn shutdown() {
@@ -195,7 +203,10 @@ mod tests {
         };
         assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
         cancelled.store(true, Ordering::Relaxed);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Err(CANCELLED));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(CANCELLED)
+        );
         worker.join().unwrap();
         assert!(gate.try_lock().is_none());
         drop(first);
@@ -252,7 +263,10 @@ mod tests {
             })
         };
         gate.shutdown();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Err(CANCELLED));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(CANCELLED)
+        );
         waiter.join().unwrap();
         drop(first);
         assert!(gate.try_lock().is_none());

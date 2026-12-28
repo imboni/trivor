@@ -4,7 +4,7 @@ import { type ModelViewerCaptureHost } from "./model-scene-access";
 
 export type CutoutFrameGuideDeps = {
   getModelViewer: () => ModelViewerCaptureHost | null;
-  getMaxLongEdge?: () => number;
+  getOptions?: () => typeof DEFAULT_CUTOUT_OPTIONS;
 };
 
 export class CutoutFrameGuide {
@@ -13,6 +13,7 @@ export class CutoutFrameGuide {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private updateGen = 0;
   private measuring = false;
+  private updateRequested = false;
   private boundMv: ModelViewerCaptureHost | null = null;
   private cameraListenerAttached = false;
   private readonly onCameraChange = () => this.scheduleUpdate(120);
@@ -62,9 +63,17 @@ export class CutoutFrameGuide {
 
   scheduleUpdate(debounceMs = 120): void {
     if (!this.enabled) return;
+    // A progressive replacement can retain visibility without setVisible()
+    // running again. Camera events must follow the newly displayed element.
+    this.bindModelViewer(this.deps.getModelViewer());
+    // Invalidate the measurement now, not only when the debounce expires.
+    // Animation scrubbing can change the pose while its readback is in flight.
+    this.updateGen++;
+    this.updateRequested = false;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
+      this.updateRequested = true;
       void this.update();
     }, debounceMs);
   }
@@ -75,21 +84,24 @@ export class CutoutFrameGuide {
       this.debounceTimer = null;
     }
     this.updateGen++;
+    this.updateRequested = false;
   }
 
   private async update(): Promise<void> {
-    if (!this.enabled || this.measuring) return;
+    if (!this.enabled || this.measuring || !this.updateRequested) return;
+    this.updateRequested = false;
     const mv = this.deps.getModelViewer();
     if (!mv?.loaded) {
       this.overlay.classList.add("hidden");
       return;
     }
 
-    const gen = ++this.updateGen;
+    const gen = this.updateGen;
     this.measuring = true;
     try {
-      const bounds = await measureCutoutFrameBounds(mv);
-      if (gen !== this.updateGen || !this.enabled) return;
+      const options = this.deps.getOptions?.() ?? DEFAULT_CUTOUT_OPTIONS;
+      const bounds = await measureCutoutFrameBounds(mv, options);
+      if (gen !== this.updateGen || !this.enabled || mv !== this.deps.getModelViewer()) return;
       if (!bounds) {
         this.overlay.classList.add("hidden");
         return;
@@ -106,10 +118,10 @@ export class CutoutFrameGuide {
       const scaleY = canvasRect.height / bounds.frameHeight;
       const silhouetteWidth = (bounds.maxX - bounds.minX + 1) * scaleX;
       const silhouetteHeight = (bounds.maxY - bounds.minY + 1) * scaleY;
-      const outputEdge = this.deps.getMaxLongEdge?.() ?? DEFAULT_CUTOUT_OPTIONS.maxLongEdge;
-      const pad = DEFAULT_CUTOUT_OPTIONS.paddingPx *
+      const outputEdge = options.maxLongEdge;
+      const pad = options.paddingPx *
         Math.max(silhouetteWidth, silhouetteHeight) /
-        (outputEdge - DEFAULT_CUTOUT_OPTIONS.paddingPx * 2);
+        (outputEdge - options.paddingPx * 2);
 
       const left = canvasRect.left - hostRect.left + bounds.minX * scaleX - pad;
       const top = canvasRect.top - hostRect.top + bounds.minY * scaleY - pad;
@@ -122,9 +134,12 @@ export class CutoutFrameGuide {
       this.overlay.style.height = `${Math.max(1, Math.min(hostRect.height, top + height) - Math.max(0, top))}px`;
       this.overlay.classList.remove("hidden");
     } catch {
-      if (gen === this.updateGen) this.overlay.classList.add("hidden");
+      if (gen === this.updateGen && mv === this.deps.getModelViewer()) this.overlay.classList.add("hidden");
     } finally {
       this.measuring = false;
+      // A request whose timer fired during readback must not be dropped. Start
+      // just the latest request; no polling while the current readback is busy.
+      if (this.enabled && this.updateRequested) void this.update();
     }
   }
 }

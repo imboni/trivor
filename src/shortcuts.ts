@@ -2,6 +2,7 @@ import type { UiBundle } from "./types";
 
 export type ShortcutId =
   | "open_file"
+  | "library_search"
   | "open_folder"
   | "settings"
   | "close_settings"
@@ -45,6 +46,13 @@ const DEFINITIONS: ShortcutDefinition[] = [
     defaults: [{ key: "o", meta: true, shift: true }],
     customizable: true,
     label: (ui) => ui.open_folder.replace(/…|\.\.\.$/, "").trim(),
+  },
+  {
+    id: "library_search",
+    category: "general",
+    defaults: [{ key: "f", meta: true }],
+    customizable: true,
+    label: (ui) => ui.library_search,
   },
   {
     id: "settings",
@@ -162,19 +170,30 @@ function loadOverrides(): Partial<Record<ShortcutId, ShortcutBinding[]>> {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<Record<ShortcutId, ShortcutBinding[]>>;
-    if (!parsed || typeof parsed !== "object") return {};
-    return parsed;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const valid: Partial<Record<ShortcutId, ShortcutBinding[]>> = {};
+    for (const { id, customizable } of DEFINITIONS) {
+      const saved = parsed[id];
+      if (!customizable || !Array.isArray(saved) || saved.length !== 1) continue;
+      const binding = saved[0];
+      if (!binding || typeof binding.key !== "string" || !binding.key || binding.key.length > 40) continue;
+      if ([binding.meta, binding.ctrl, binding.alt, binding.shift].some(v => v !== undefined && typeof v !== "boolean")) continue;
+      const normalized = { ...binding, key: normalizeKey(binding.key) };
+      if (!findConflict(id, normalized, valid)) valid[id] = [normalized];
+    }
+    return valid;
   } catch {
     return {};
   }
 }
 
 function saveOverrides(overrides: Partial<Record<ShortcutId, ShortcutBinding[]>>): void {
-  if (Object.keys(overrides).length === 0) {
-    localStorage.removeItem(STORAGE_KEY);
-    return;
+  try {
+    if (Object.keys(overrides).length === 0) localStorage.removeItem(STORAGE_KEY);
+    else localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // Keep the in-memory bindings when storage is unavailable.
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
 }
 
 export class ShortcutStore {

@@ -38,13 +38,13 @@ export type SceneGuideSyncOptions = {
 const GRID_OBJECT_NAME = "trivor-model-grid";
 const GUIDES_CORE_NAME = "trivor-scene-guides-core";
 
-let appliedThemeEpoch = -1;
-let appliedOpts: SceneGuideSyncOptions | null = null;
+// The model can contain arbitrary node names, including GUIDE_GROUP_NAME.
+// Keep the actual group we own instead of walking imported meshes by name.
+const ownedGuides = new WeakMap<ModelScene, { root: Group; epoch: number; options: SceneGuideSyncOptions }>();
 
-/** Call when the loaded model changes so guides are rebuilt for the new bounds. */
-export function resetSceneGuideSyncCache(): void {
-  appliedThemeEpoch = -1;
-  appliedOpts = null;
+export function releaseSceneGuides(mv: GuideModelViewer): void {
+  const scene = readModelScene(mv);
+  if (scene) removeGuides(scene);
 }
 
 export function syncSceneGuides(
@@ -56,15 +56,16 @@ export function syncSceneGuides(
   if (!modelScene) return;
 
   const wantsGuides = (opts.previewGrid || opts.showGuides) && mv.loaded;
-  const existing = modelScene.target.getObjectByName(GUIDE_GROUP_NAME);
+  const existing = ownedGuides.get(modelScene);
   const themeEpoch = sceneThemeEpoch();
 
   if (
     !force &&
-    appliedThemeEpoch === themeEpoch &&
-    appliedOpts?.previewGrid === opts.previewGrid &&
-    appliedOpts?.showGuides === opts.showGuides &&
-    guidesMatchExisting(existing, opts, wantsGuides)
+    wantsGuides &&
+    existing?.epoch === themeEpoch &&
+    existing.root.parent === modelScene.target &&
+    existing.options.previewGrid === opts.previewGrid &&
+    existing.options.showGuides === opts.showGuides
   ) {
     return;
   }
@@ -72,9 +73,7 @@ export function syncSceneGuides(
   removeGuides(modelScene);
 
   if (!wantsGuides) {
-    appliedThemeEpoch = themeEpoch;
-    appliedOpts = { ...opts };
-    requestRender(modelScene);
+    if (existing) requestRender(modelScene);
     return;
   }
 
@@ -104,8 +103,7 @@ export function syncSceneGuides(
   assignSceneGuideLayers(root);
   modelScene.getCamera().layers.enable(SCENE_GUIDE_RENDER_LAYER);
   modelScene.target.add(root);
-  appliedThemeEpoch = themeEpoch;
-  appliedOpts = { ...opts };
+  ownedGuides.set(modelScene, { root, epoch: themeEpoch, options: { ...opts } });
   requestRender(modelScene);
 }
 
@@ -114,18 +112,6 @@ function assignSceneGuideLayers(root: Group): void {
     obj.layers.disableAll();
     obj.layers.enable(SCENE_GUIDE_RENDER_LAYER);
   });
-}
-
-function guidesMatchExisting(
-  existing: Object3D | undefined,
-  opts: SceneGuideSyncOptions,
-  wantsGuides: boolean,
-): boolean {
-  if (!wantsGuides) return existing == null;
-  if (!existing) return false;
-  const hasGrid = existing.getObjectByName(GRID_OBJECT_NAME) != null;
-  const hasCore = existing.getObjectByName(GUIDES_CORE_NAME) != null;
-  return hasGrid === opts.previewGrid && hasCore === opts.showGuides;
 }
 
 function readBounds(modelScene: ModelScene, mv: GuideModelViewer): Box3 {
@@ -362,10 +348,11 @@ function requestRender(modelScene: ModelScene): void {
 }
 
 function removeGuides(modelScene: ModelScene): void {
-  const existing = modelScene.target.getObjectByName(GUIDE_GROUP_NAME);
+  const existing = ownedGuides.get(modelScene);
   if (!existing) return;
-  disposeObject(existing);
-  existing.removeFromParent();
+  ownedGuides.delete(modelScene);
+  disposeObject(existing.root);
+  existing.root.removeFromParent();
 }
 
 function disposeObject(obj: Object3D): void {

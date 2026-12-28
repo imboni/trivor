@@ -190,7 +190,11 @@ function exportHarness({ blobFails = false } = {}) {
       createElement() {
         return {
           width: 0, height: 0,
-          getContext: () => ({ putImageData() {}, drawImage(...args) { draws.push(args); } }),
+          getContext(type, options) {
+            assert.equal(type, '2d');
+            assert.equal(options?.willReadFrequently, true, 'keep WebKit strip colors on both surfaces');
+            return { putImageData() {}, drawImage(...args) { draws.push(args); } };
+          },
           toBlob(callback) {
             encoded.push({ width: this.width, height: this.height });
             callback({ arrayBuffer: () => blobFails ? Promise.reject(new Error('encode failed')) : Promise.resolve(new ArrayBuffer(4)) });
@@ -230,4 +234,23 @@ test('unavailable persistence does not prevent selecting export settings', () =>
   });
   assert.equal(h.loadCutoutUserOptions().maxLongEdge, 2048);
   assert.doesNotThrow(() => h.saveCutoutUserOptions({ maxLongEdge: 4096, superSampling: 2 }));
+});
+
+test('viewport export keeps aspect, excludes padding and renders guides and shadow in both passes', async () => {
+  const h = exportHarness();
+  await h.api.exportCutoutPng({ mv: {}, options: {
+    crop: 'viewport', maxLongEdge: 1024, paddingPx: 64, includeGuides: true, includeShadow: true,
+  } });
+  assert.deepEqual(h.encoded, [{ width: 512, height: 1024 }]);
+  assert.equal(h.draws[0][5], 0);
+  assert.equal(h.captures[1].region.width, 20);
+  assert.ok(h.captures.every(c => c.includeGuides && c.includeShadow));
+});
+
+test('legacy and corrupt cutout settings preserve compatible fields and never enable auto-copy implicitly', () => {
+  let value = { maxLongEdge: 4096, superSampling: 1 };
+  const h = loadModule('cutout-options', {}, {localStorage: {getItem: () => JSON.stringify(value)}});
+  assert.deepEqual({...h.loadCutoutUserOptions()}, {...h.DEFAULT_CUTOUT_USER_OPTIONS, ...value});
+  value = { maxLongEdge: 1024, paddingPx: 10000, crop: 'unknown', output: 'true', solid: 1, color: 'red', autoFit: 'yes' };
+  assert.deepEqual({...h.loadCutoutUserOptions()}, {...h.DEFAULT_CUTOUT_USER_OPTIONS, maxLongEdge: 1024, paddingPx: 64});
 });

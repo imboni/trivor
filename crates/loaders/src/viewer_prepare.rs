@@ -1,4 +1,5 @@
 //! Progressive, budget-checked viewer assets. Original sources remain untouched.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -25,7 +26,11 @@ pub struct PreparedViewerModel {
     pub next_level: Option<ViewerDetail>,
 }
 
-pub(crate) fn reject_large_legacy_import(path: &Path) -> Result<(), LoadError> {
+pub(crate) fn legacy_viewer_paths(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<BTreeSet<PathBuf>, LoadError> {
+    check_cancelled(path, cancelled)?;
     let unsupported =
         || crate::asset_uri::parse_error(path, "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED");
     let size = crate::limits::file_size(path)?;
@@ -36,33 +41,57 @@ pub(crate) fn reject_large_legacy_import(path: &Path) -> Result<(), LoadError> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("obj"))
     {
-        let mut total_bytes = 0u64;
-        let mut decoded_textures = 0u64;
-        for dependency in crate::cache::referenced_paths(path)? {
-            total_bytes = total_bytes.saturating_add(crate::limits::file_size(&dependency)?);
-            if total_bytes >= PREVIEW_OPTIMIZE_BYTES {
+        let paths = crate::cache::obj_dependencies(path, cancelled)?;
+        check_obj_dependencies(path, &paths, cancelled)?;
+        Ok(paths)
+    } else {
+        Ok(BTreeSet::from([path.to_owned()]))
+    }
+}
+
+/// Reuse already discovered dependencies during export instead of parsing the
+/// source and every MTL again for the same size/texture guard.
+pub(crate) fn check_legacy_obj_dependencies(
+    path: &Path,
+    dependencies: &BTreeSet<PathBuf>,
+) -> Result<u64, LoadError> {
+    check_obj_dependencies(path, dependencies, &AtomicBool::new(false))
+}
+
+fn check_obj_dependencies(
+    path: &Path,
+    dependencies: &BTreeSet<PathBuf>,
+    cancelled: &AtomicBool,
+) -> Result<u64, LoadError> {
+    let unsupported =
+        || crate::asset_uri::parse_error(path, "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED");
+    let mut total_bytes = 0u64;
+    let mut decoded_textures = 0u64;
+    for dependency in dependencies {
+        check_cancelled(path, cancelled)?;
+        total_bytes = total_bytes.saturating_add(crate::limits::file_size(dependency)?);
+        if total_bytes >= PREVIEW_OPTIMIZE_BYTES {
+            return Err(unsupported());
+        }
+        if dependency
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "ktx" | "ktx2" | "tga" | "bmp"
+                )
+            })
+        {
+            decoded_textures = decoded_textures.saturating_add(
+                crate::gltf_inspect::external_image_decoded_bytes(dependency)?,
+            );
+            if decoded_textures > 128 * 1024 * 1024 {
                 return Err(unsupported());
-            }
-            if dependency
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| {
-                    matches!(
-                        e.to_ascii_lowercase().as_str(),
-                        "png" | "jpg" | "jpeg" | "webp" | "ktx" | "ktx2" | "tga" | "bmp"
-                    )
-                })
-            {
-                decoded_textures = decoded_textures.saturating_add(
-                    crate::gltf_inspect::external_image_decoded_bytes(&dependency)?,
-                );
-                if decoded_textures > 128 * 1024 * 1024 {
-                    return Err(unsupported());
-                }
             }
         }
     }
-    Ok(())
+    Ok(total_bytes)
 }
 
 pub fn prepare_viewer_model(
@@ -81,10 +110,11 @@ pub fn prepare_viewer_model(
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext != "glb" && ext != "gltf" {
-        if ext == "obj" || ext == "stl" {
-            reject_large_legacy_import(&source)?;
-        }
-        let path = crate::resolve_viewer_model(&source, progress)?;
+        let path = if ext == "obj" || ext == "stl" {
+            crate::gltf_import::legacy_viewer_cache(&source, cancelled, progress)?
+        } else {
+            crate::resolve_viewer_model(&source, progress)?
+        };
         check_cancelled(&source, cancelled)?;
         return Ok(PreparedViewerModel {
             path,
@@ -95,7 +125,7 @@ pub fn prepare_viewer_model(
     let stats = inspect_gltf_file_cancellable(&source, cancelled)?;
     check_cancelled(&source, cancelled)?;
     if !needs_preview_optimize(&stats) {
-        let path = crate::resolve_viewer_model(&source, progress)?;
+        let path = crate::gltf_pack::prepare_original_gltf(&source, &stats, cancelled, progress)?;
         check_cancelled(&source, cancelled)?;
         return Ok(PreparedViewerModel {
             path,
@@ -104,7 +134,7 @@ pub fn prepare_viewer_model(
         });
     }
     if level.is_none() {
-        if let Some(path) = cached_stage(&source, ViewerDetail::Detail, cancelled)? {
+        if let Some(path) = cached_stage(&source, &stats, ViewerDetail::Detail, cancelled)? {
             check_cancelled(&source, cancelled)?;
             if let Some(progress) = progress {
                 progress(100);
@@ -115,7 +145,7 @@ pub fn prepare_viewer_model(
                 next_level: None,
             });
         }
-        if let Some(path) = cached_stage(&source, ViewerDetail::Preview, cancelled)? {
+        if let Some(path) = cached_stage(&source, &stats, ViewerDetail::Preview, cancelled)? {
             check_cancelled(&source, cancelled)?;
             if let Some(progress) = progress {
                 progress(100);

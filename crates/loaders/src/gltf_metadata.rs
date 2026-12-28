@@ -35,10 +35,7 @@ impl<R: Read> Read for MetadataReader<'_, R> {
                 .cancelled
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "MODEL_PREPARATION_CANCELLED",
-                ));
+                return Err(io::Error::other("MODEL_PREPARATION_CANCELLED"));
             }
             let len = self.input.read(&mut input)?;
             if len == 0 {
@@ -98,6 +95,7 @@ impl<R: Read> Read for MetadataReader<'_, R> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T, LoadError> {
     read_inner(path, None)
 }

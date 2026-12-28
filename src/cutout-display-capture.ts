@@ -1,11 +1,18 @@
 import type { ModelScene } from "@google/model-viewer/lib/three-components/ModelScene.js";
 import type { Renderer } from "@google/model-viewer/lib/three-components/Renderer.js";
 import {
+  Box3,
   Color,
   HalfFloatType,
   Matrix4,
   NeutralToneMapping,
+  Vector3,
   Vector4,
+  OrthographicCamera,
+  type Camera,
+  type InstancedMesh,
+  type SkinnedMesh,
+  type PerspectiveCamera,
   WebGLRenderTarget,
   type Object3D,
   type WebGLRenderer,
@@ -46,6 +53,11 @@ export type CutoutCaptureRegion = {
 
 export type CutoutCaptureOptions = {
   includeShadow?: boolean;
+  includeGuides?: boolean;
+  autoFit?: boolean;
+  angle?: number;
+  /** Scoped to a single frozen pose, shared by all passes and views. */
+  pose?: { bounds?: Box3 };
   /** Multiplier on the measured scene/region size, independent of device density. */
   renderScale?: number;
   /** Crop in the pixel coordinates of an earlier measurement. */
@@ -99,8 +111,8 @@ function captureCutoutFrameOffscreenInner(
   if (gl.isContextLost()) throw new CutoutExportError("not_ready");
   const region = opts.region ?? sceneRegion(renderer, modelScene);
   const renderScale = opts.renderScale ?? 1;
-  const width = Math.ceil(region.width * renderScale);
-  const height = Math.ceil(region.height * renderScale);
+  const width = Math.ceil(region.width * renderScale - 1e-8);
+  const height = Math.ceil(region.height * renderScale - 1e-8);
   if (![width, height, region.x, region.y, region.fullWidth, region.fullHeight].every(Number.isFinite)) {
     throw new CutoutExportError("too_large");
   }
@@ -122,11 +134,13 @@ function captureCutoutFrameOffscreenInner(
   // attributes (which otherwise freezes responsive framing and emits camera-change).
   const liveCamera = modelScene.getCamera();
   liveCamera.updateWorldMatrix(true, false);
-  const camera = liveCamera.clone();
+  const camera = opts.angle === undefined ? liveCamera.clone() : new OrthographicCamera();
+  camera.layers.mask = liveCamera.layers.mask;
   camera.matrixAutoUpdate = false;
   camera.matrix.copy(liveCamera.matrixWorld);
-  camera.layers.mask &= ~GUIDE_LAYER_MASK;
-  const fullProjection = liveCamera.projectionMatrix.clone();
+  if (!opts.includeGuides) camera.layers.mask &= ~GUIDE_LAYER_MASK;
+  if (opts.autoFit) fitCaptureCamera(camera, modelScene, opts);
+  const fullProjection = camera.projectionMatrix.clone();
   const cropProjection = new Matrix4();
 
   const includeShadow = opts.includeShadow ?? false;
@@ -238,6 +252,86 @@ function captureCutoutFrameOffscreenInner(
     for (const [object, visible] of savedShadowVisibility) object.visible = visible;
     modelScene.queueRender();
   }
+}
+
+/** ModelScene.boundingBox describes the rest pose. Keep the interactive
+ * framing untouched and measure only the frozen model in target space. */
+function captureBounds(scene: ModelScene): Box3 {
+  const model = scene.model;
+  if (!model || !scene.animationNames.length) return scene.boundingBox;
+  model.updateWorldMatrix(true, true);
+  const inverse = scene.target.matrixWorld.clone().invert();
+  const transform = new Matrix4();
+  const bounds = new Box3();
+  const part = new Box3();
+  const vertex = new Vector3();
+  model.traverseVisible((object) => {
+    const mesh = object as SkinnedMesh;
+    if (!mesh.geometry?.attributes.position) return;
+    transform.multiplyMatrices(inverse, object.matrixWorld);
+    const instances = object as InstancedMesh;
+    if (instances.isInstancedMesh) {
+      if (!instances.boundingBox) instances.computeBoundingBox();
+      bounds.union(part.copy(instances.boundingBox!).applyMatrix4(transform));
+    } else if (mesh.isSkinnedMesh || mesh.morphTargetInfluences?.length) {
+      for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
+        bounds.expandByPoint(mesh.getVertexPosition(i, vertex).applyMatrix4(transform));
+      }
+    } else {
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      bounds.union(part.copy(mesh.geometry.boundingBox!).applyMatrix4(transform));
+    }
+  });
+  return bounds;
+}
+
+function fitCaptureCamera(camera: Camera, scene: ModelScene, { angle, pose = {} }: CutoutCaptureOptions): void {
+  scene.target.updateWorldMatrix(true, false);
+  const box = pose.bounds ??= captureBounds(scene);
+  if (box.isEmpty()) throw new CutoutExportError("empty");
+  const center = box.getCenter(new Vector3()).applyMatrix4(scene.target.matrixWorld);
+  if (angle === undefined) {
+    camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
+  } else {
+    // The target's world transform includes the current turntable rotation.
+    scene.target.getWorldQuaternion(camera.quaternion);
+    camera.rotateY(angle);
+  }
+  const inverse = camera.quaternion.clone().invert();
+  const ortho = camera instanceof OrthographicCamera;
+  const perspective = camera as PerspectiveCamera;
+  const aspect = scene.width / scene.height;
+  const tanY = ortho ? 1 : Math.tan(perspective.getEffectiveFOV() * Math.PI / 360);
+  const tanX = tanY * aspect;
+  let distance = 0;
+  let depth = 0;
+  const corner = new Vector3();
+  for (const x of [box.min.x, box.max.x]) {
+    for (const y of [box.min.y, box.max.y]) {
+      for (const z of [box.min.z, box.max.z]) {
+        corner.set(x, y, z).applyMatrix4(scene.target.matrixWorld).sub(center).applyQuaternion(inverse);
+        const extent = Math.max(Math.abs(corner.x) / tanX, Math.abs(corner.y) / tanY);
+        distance = Math.max(distance, ortho ? extent : corner.z + extent);
+        depth = Math.max(depth, Math.abs(corner.z));
+      }
+    }
+  }
+  distance *= 1.08;
+  if (!Number.isFinite(distance) || distance <= 0) throw new CutoutExportError("empty");
+  if (ortho) {
+    camera.left = -distance * aspect;
+    camera.right = distance * aspect;
+    camera.top = distance;
+    camera.bottom = -distance;
+    distance += depth;
+  }
+  camera.position.set(0, 0, distance).applyQuaternion(camera.quaternion).add(center);
+  const projection = ortho ? camera : perspective;
+  projection.near = Math.max(distance * 0.0001, (distance - depth) * 0.25);
+  projection.far = (distance + depth) * 4;
+  camera.updateMatrix();
+  camera.updateMatrixWorld(true);
+  projection.updateProjectionMatrix();
 }
 
 function applyCutoutRendererExposure(

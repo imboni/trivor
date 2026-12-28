@@ -4,6 +4,7 @@ Run: python3 tests/browser-chrome.py
 Requires Python Playwright and Chromium (or TRIVOR_CHROME). No server or build.
 Native traffic lights, vibrancy and system appearance need a macOS app check.
 """
+import json
 import os
 from pathlib import Path
 
@@ -12,7 +13,41 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_toolbar(page, left_inset):
+    # Simulate the loaded workspace, including the case where the library
+    # toggle is absent and Open becomes the first control.
+    page.evaluate("""() => {
+        document.querySelector('.open-btn span').textContent = 'Open';
+        for (const selector of ['.library-slot', '.explorer-drawer', '.inspector-panel'])
+            document.querySelector(selector).classList.add('is-visible');
+        document.getAnimations().forEach(animation => animation.finish());
+    }""")
+    controls = [page.locator(f'[data-action="{action}"]') for action in
+                ('toggle-library', 'open', 'settings')]
+    toggle, opened, settings = [button.bounding_box() for button in controls]
+    drawer = page.locator('.explorer-drawer').bounding_box()
+    inspector = page.locator('.inspector-panel').bounding_box()
+    brand = page.locator('.workspace-brand').bounding_box()
+    width = page.viewport_size["width"]
+    assert toggle['x'] == drawer['x'] == left_inset
+    assert settings['x'] + settings['width'] == inspector['x'] + inspector['width'] == width - left_inset
+    assert toggle['y'] == opened['y'] == settings['y']
+    assert toggle['y'] >= 38 and toggle['y'] + toggle['height'] < drawer['y']
+    assert toggle['x'] + toggle['width'] < opened['x']
+    assert abs(brand['x'] + brand['width'] / 2 - width / 2) < 1
+    for button in controls:
+        assert button.evaluate("""el => {
+            const {x, y, width, height} = el.getBoundingClientRect();
+            return el.contains(document.elementFromPoint(x + width/2, y + height/2));
+        }""")
+    assert page.evaluate("document.elementFromPoint(innerWidth/2, 54).matches('.titlebar-drag')")
+    page.locator('.library-slot').evaluate("el => el.classList.remove('is-visible')")
+    assert controls[1].bounding_box()['x'] == left_inset
+
+
 def main():
+    config = json.loads((ROOT / 'src-tauri/tauri.conf.json').read_text())
+    left_inset = config['app']['windows'][0]['trafficLightPosition']['x']
     source = (ROOT / "src/app.ts").read_text()
     shell = source.split("const SHELL_HTML = `", 1)[1].split("`;", 1)[0]
     assert "${" not in shell, "App markup now needs template evaluation"
@@ -26,7 +61,7 @@ def main():
         browser = p.chromium.launch(headless=True, executable_path=executable)
         try:
             page = browser.new_page(reduced_motion="reduce")
-            for width, height in [(1024, 680), (1280, 840)]:
+            for width, height in [(1024, 680), (1100, 760), (1280, 840)]:
                 page.set_viewport_size({"width": width, "height": height})
                 for theme in ("light", "dark"):
                     page.set_content(
@@ -35,6 +70,7 @@ def main():
                         f'<body><div id="app"><div class="shell">{shell}</div></div></body></html>'
                     )
                     assert page.evaluate("document.elementFromPoint(400, 20).classList.contains('titlebar-drag')")
+                    check_toolbar(page, left_inset)
 
                     # Settings should intercept its entire backdrop, including
                     # the titlebar area, instead of accidentally moving the app.

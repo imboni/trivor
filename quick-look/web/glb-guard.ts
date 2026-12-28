@@ -95,6 +95,46 @@ function ref<T>(items: T[], value: unknown): T {
   return items[i];
 }
 
+/** Native responses have an exact, uncompressed Content-Length. Copy each
+ * chunk directly into the final buffer so a large preview doesn't retain a
+ * second full set of chunks. Unknown-length streams still have a hard cap. */
+export async function readModelResponse(response: Response, limits: PreviewLimits): Promise<ArrayBuffer> {
+  if (!response.ok) fail();
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (declared > limits.file) bound(declared, limits.file, "file");
+  const exact = Number.isSafeInteger(declared) && declared > 0 && !response.headers.get("content-encoding");
+  if (!response.body) {
+    const data = await response.arrayBuffer();
+    bound(data.byteLength, limits.file, "file");
+    if (exact && data.byteLength !== declared) fail();
+    return data;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    const output = exact ? new Uint8Array(declared) : null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const next = bound(bytes + value.byteLength, limits.file, "file");
+      if (output) {
+        if (next > declared) fail();
+        output.set(value, bytes);
+      } else if (value.byteLength) chunks.push(value);
+      bytes = next;
+    }
+    if (output) {
+      if (bytes !== declared) fail();
+      return output.buffer;
+    }
+    const combined = new Uint8Array(bytes);
+    let offset = 0;
+    for (const chunk of chunks) { combined.set(chunk, offset); offset += chunk.byteLength; }
+    return combined.buffer;
+  } finally { await reader.cancel().catch(() => {}); }
+}
+
 /** glTF extensions may contain URI fields too. No asset can escape into a
  * network request, another local file, or an HTML/SVG document. */
 function checkUris(root: unknown, limits: PreviewLimits): void {
@@ -113,12 +153,23 @@ function checkUris(root: unknown, limits: PreviewLimits): void {
   }
 }
 
+// checkUris has already enforced the alphabet and placement of any padding.
+// Compute the exact decoded length without decoding every geometry buffer.
+function dataLength(uri: string): number {
+  const length = uri.length - uri.indexOf(",") - 1;
+  if (length === 0 || length % 4 !== 0) fail();
+  return length / 4 * 3 - (uri.endsWith("==") ? 2 : uri.endsWith("=") ? 1 : 0);
+}
+
 function dataBytes(uri: string, limits: PreviewLimits): Uint8Array {
+  if (dataLength(uri) > limits.file) fail();
   const encoded = uri.slice(uri.indexOf(",") + 1);
-  if (encoded.length > limits.file * 4 / 3 || encoded.length % 4 !== 0) fail();
   let decoded: string;
   try { decoded = atob(encoded); } catch { return fail(); }
-  return Uint8Array.from(decoded, (ch) => ch.charCodeAt(0));
+  // Uint8Array.from(string) materializes the iterable before mapping it.
+  const bytes = new Uint8Array(decoded.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = decoded.charCodeAt(i);
+  return bytes;
 }
 
 type TextureBlock = readonly [width: number, height: number, bytes: number, minimumBlocks?: number];
@@ -289,12 +340,13 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
   for (let i = 0; i < buffers.length; i++) {
     const buffer = buffers[i];
     const size = integer(buffer.byteLength);
-    decodedBuffers = sum(decodedBuffers, size, limits.geometry, "geometry");
+    const allocation = buffer.uri === undefined ? size : dataLength(buffer.uri);
+    if (!size || allocation < size) fail();
+    decodedBuffers = sum(decodedBuffers, allocation, limits.geometry, "geometry");
     // The meshopt extension may declare a URI-less virtual fallback buffer.
     if (buffer.uri === undefined && !(buffer.extensions?.EXT_meshopt_compression?.fallback === true)) {
       if (i !== 0 || size > binary.byteLength || binary.byteLength - size > 3) fail();
     }
-    if (buffer.uri !== undefined && Math.floor(buffer.uri.split(",")[1].length / 4) * 3 < size) fail();
   }
   const bufferViews = list(json.bufferViews).map(object);
   let copiedBufferViews = 0;
@@ -329,7 +381,7 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
 
   let preparedTriangles = 0, preparedDraws = 0;
   const meshes = list(json.meshes, limits.draws, "draws").map((mesh) => {
-    let triangles = 0, morphDraws = 0, morphTargets = 0;
+    let triangles = 0, morphDraws = 0, morphTargets = 0, canInstance = true;
     const primitives = list(object(mesh).primitives, limits.draws, "draws");
     for (const item of primitives) {
       const primitive = object(item);
@@ -339,6 +391,7 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
       for (const index of Object.values(attributes)) ref(accessors, index);
       const count = integer(primitive.indices === undefined ? position.count : ref(accessors, primitive.indices).count);
       const mode = integer(primitive.mode ?? 4, 6);
+      if (mode < 4) canInstance = false;
       // Lines and points also cost work; bound their element counts similarly.
       triangles = sum(triangles, mode === 4 ? Math.ceil(count / 3) : count, limits.triangles, "triangles");
       const targets = list(primitive.targets, 64);
@@ -348,7 +401,7 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
     }
     preparedTriangles = sum(preparedTriangles, triangles, limits.triangles, "triangles");
     preparedDraws = sum(preparedDraws, primitives.length, limits.draws, "draws");
-    return { triangles, draws: primitives.length, morphDraws, morphTargets };
+    return { triangles, draws: primitives.length, morphDraws, morphTargets, canInstance };
   });
   const nodes = list(json.nodes, limits.nodes, "nodes").map(object);
   const children = nodes.map((node) => list(node.children, limits.nodes, "nodes").map((index) => { ref(nodes, index); return index as number; }));
@@ -385,8 +438,9 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
     const instancing = node.extensions?.EXT_mesh_gpu_instancing;
     if (instancing !== undefined) {
       const attributes = Object.values(object(object(instancing).attributes));
-      if (!attributes.length) fail();
+      if (!attributes.length || node.mesh === undefined) fail();
       copies = integer(ref(accessors, attributes[0]).count);
+      if (!copies) fail();
       for (const attr of attributes) if (ref(accessors, attr).count !== copies) fail();
       instances = sum(instances, Math.max(0, copies - 1), limits.nodes, "nodes");
     }
@@ -394,6 +448,11 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
       const mesh = ref(meshes, node.mesh);
       triangles = sum(triangles, mesh.triangles * copies, limits.triangles, "triangles");
       draws = sum(draws, mesh.draws, limits.draws, "draws");
+      // Three creates one InstancedMesh per triangle primitive. Even when
+      // they share TRS accessors, every primitive owns a Float32 matrix array.
+      if (instancing !== undefined && mesh.canInstance) {
+        geometryBytes = sum(geometryBytes, copies * mesh.draws * 16 * 4, limits.geometry, "geometry");
+      }
     }
     for (const child of children[index]) queue.push({ index: child, depth: depth + 1 });
   }
@@ -455,8 +514,12 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
     let bytes: Uint8Array;
     let mime: string;
     if (image.uri !== undefined) {
+      // GLTFLoader prefers a bufferView when present. Never validate one
+      // source and pass another, potentially much larger image to the decoder.
+      if (image.bufferView !== undefined) fail();
       bytes = dataBytes(image.uri, limits);
       mime = image.uri.slice(5, image.uri.indexOf(";")).toLowerCase();
+      if (image.mimeType !== undefined && image.mimeType !== mime) fail();
     } else {
       const entry = ref(bufferViews, image.bufferView);
       if (entry.extensions?.EXT_meshopt_compression) fail("unsupported");
@@ -494,4 +557,57 @@ export function inspectGlb(data: ArrayBuffer, limits: PreviewLimits = THUMBNAIL_
   list(json.skins, 512);
   if (!draws || !triangles) fail("unsupported");
   return { triangles, draws, geometryBytes, textureBytes };
+}
+
+/** Only the thumbnail renderer owns this buffer. Reuse its existing storage
+ * for a geometry-only retry so no second BIN allocation is needed. */
+export function prepareThumbnailModel(data: ArrayBuffer, allowDense: boolean): "full" | "geometry" {
+  try {
+    inspectGlb(data, THUMBNAIL_LIMITS);
+    return "full";
+  } catch (error) {
+    if (!(error instanceof PreviewError) || error.code !== "tooLarge") throw error;
+    const metric = error.detail?.metric;
+    const dense = metric === "triangles";
+    if (dense ? !allowDense || data.byteLength > 8 * 1024 * 1024 : metric !== "textures") throw error;
+
+    // inspectGlb has already checked the GLB header, all URIs and all required
+    // extensions. Keep the original JSON chunk size and BIN offsets unchanged.
+    const bytes = new Uint8Array(data, 20, new DataView(data).getUint32(12, true));
+    const json = object(JSON.parse(new TextDecoder().decode(bytes)));
+    if (!Array.isArray(json.images) || !json.images.length || json.images.length > 256 ||
+        !Array.isArray(json.textures) || !json.textures.length || json.textures.length > 256 ||
+        !Array.isArray(json.materials) || !json.materials.length || json.materials.length > 512) throw error;
+    delete json.images;
+    delete json.textures;
+    delete json.samplers;
+    // Whitelist scalar properties. In particular, optional material extensions
+    // can refer to maps even when standard PBR fields contain no texture.
+    json.materials = json.materials.map((value: unknown) => {
+      const { pbrMetallicRoughness, emissiveFactor, doubleSided, alphaMode, alphaCutoff } = object(value);
+      const material: Json = { emissiveFactor, doubleSided, alphaMode, alphaCutoff };
+      if (pbrMetallicRoughness !== undefined) {
+        const { baseColorFactor, metallicFactor, roughnessFactor } = object(pbrMetallicRoughness);
+        material.pbrMetallicRoughness = { baseColorFactor, metallicFactor, roughnessFactor };
+      }
+      return material;
+    });
+    const imageExtensions = new Set(["KHR_texture_basisu", "EXT_texture_webp", "KHR_texture_transform"]);
+    for (const key of ["extensionsRequired", "extensionsUsed"]) {
+      if (json[key] === undefined) continue;
+      if (!Array.isArray(json[key])) fail();
+      json[key] = json[key].filter((extension: string) => !imageExtensions.has(extension));
+      if (!json[key].length) delete json[key];
+    }
+    const replacement = new TextEncoder().encode(JSON.stringify(json));
+    if (replacement.length > bytes.length) throw error;
+    bytes.set(replacement);
+    bytes.fill(0x20, replacement.length);
+    // Re-run every guard, including ones after the first exceeded budget.
+    // A denser mesh must fit a smaller geometry budget with zero texture cost.
+    const geometry = dense ? 96 * 1024 * 1024 : THUMBNAIL_LIMITS.geometry;
+    inspectGlb(data, { ...THUMBNAIL_LIMITS, textures: 0, geometry, decoded: geometry,
+      triangles: dense ? 1_800_000 : THUMBNAIL_LIMITS.triangles });
+    return "geometry";
+  }
 }

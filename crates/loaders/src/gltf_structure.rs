@@ -1,15 +1,13 @@
 //! Bounded, header-only structural overviews. Every visible box comes from an
 //! accessor's real bounds; this is deliberately not a replacement geometry LOD.
 
-use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
 
 use glam::{Mat4, Quat, Vec3};
 use serde::de::{Error, SeqAccess, Visitor};
@@ -177,10 +175,7 @@ struct CancellableReader<'a, R> {
 impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "MODEL_PREPARATION_CANCELLED",
-            ));
+            return Err(std::io::Error::other("MODEL_PREPARATION_CANCELLED"));
         }
         self.reader.read(buffer)
     }
@@ -563,20 +558,8 @@ pub(crate) fn structure_preview_to_cache(
     let source = source
         .canonicalize()
         .map_err(|error| io_error(source, error))?;
-    let metadata = source
-        .metadata()
-        .map_err(|error| io_error(&source, error))?;
-    let mut hash = DefaultHasher::new();
-    source.hash(&mut hash);
-    metadata.len().hash(&mut hash);
-    metadata
-        .modified()
-        .ok()
-        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_nanos())
-        .hash(&mut hash);
-    let destination =
-        crate::viewer_cache_dir().join(format!("structure-v1-{:016x}.glb", hash.finish()));
+    let key = cache::cache_key_for_paths([source.as_path()], "structure-v1")?;
+    let destination = crate::viewer_cache_dir().join(format!("{key}.glb"));
     if cache::valid_glb(&destination) {
         return Ok(destination);
     }

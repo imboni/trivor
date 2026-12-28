@@ -55,6 +55,14 @@ function fixture() {
     async updateFraming() {}
     jumpCameraToGoal() { this.orbit = { ...this.goal }; this.fov = this.fovGoal; }
   }
+  const animationExports = {};
+  vm.runInNewContext(ts.transpileModule(readFileSync(new URL("../src/model-animation.ts", import.meta.url), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    exports: animationExports,
+    requestAnimationFrame: (fn) => frames.push(fn),
+    cancelAnimationFrame: (id) => { if (frames[id - 1]) frames[id - 1] = () => {}; },
+  });
   const source = readFileSync(new URL("../src/viewer.ts", import.meta.url), "utf8");
   const code = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -64,9 +72,10 @@ function fixture() {
     exports, AbortController, Error,
     require: (id) => {
       if (id === "@google/model-viewer") return {};
+      if (id === "./model-animation") return animationExports;
       if (id === "./cutout-export") return {};
       if (id === "./model-appearance") return { resetModelAppearanceCache() {} };
-      if (id === "./scene-guides") return { resetSceneGuideSyncCache() {} };
+      if (id === "./scene-guides") return { releaseSceneGuides() {} };
       if (id === "./model-scene-access") return { getModelScene: () => null };
       if (id === "./viewport-framing") return { adjustCameraForViewportInsets() {} };
       throw new Error(`Unexpected import: ${id}`);

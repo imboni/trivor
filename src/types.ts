@@ -1,4 +1,4 @@
-export type ModelExportFormat = "glb" | "gltf";
+export type ModelExportFormat = "glb" | "gltf" | "stl" | "obj";
 export type ViewerModelLevel = "original" | "structure" | "preview" | "detail";
 export interface PreparedViewerModel {
   path: string;
@@ -11,6 +11,66 @@ export interface ModelLoadProgress {
 }
 
 export interface UiBundle {
+  obj_export_title: string;
+  obj_export_notice: string;
+  obj_export_unsupported: string;
+  obj_export_invalid: string;
+  obj_export_limit: string;
+  model_export_protected: string;
+  cutout_settings: string;
+  cutout_crop: string;
+  cutout_silhouette: string;
+  cutout_viewport: string;
+  cutout_padding: string;
+  cutout_background: string;
+  cutout_transparent: string;
+  cutout_solid: string;
+  cutout_auto_fit: string;
+  cutout_shadow: string;
+  cutout_guides: string;
+  cutout_output: string;
+  cutout_output_preview: string;
+  cutout_output_save: string;
+  cutout_output_copy: string;
+  cutout_output_both: string;
+  cutout_apply: string;
+  cutout_reset: string;
+  appearance_mono: string;
+  appearance_vintage: string;
+  appearance_contrast: string;
+  appearance_hue: string;
+  appearance_saturation: string;
+  appearance_lightness: string;
+  cutout_preset_design: string;
+  cutout_preset_presentation: string;
+  cutout_preset_original: string;
+  cutout_presets: string;
+  cutout_batch: string;
+  cutout_batch_hint: string;
+  cutout_batch_progress: string;
+  cutout_batch_save: string;
+  single_model_count: string;
+  stl_export_title: string;
+  stl_export_notice: string;
+  stl_export_scale: string;
+  stl_export_scale_original: string;
+  stl_export_scale_mm: string;
+  stl_export_units_hint: string;
+  stl_export_cancel: string;
+  stl_export_confirm: string;
+  stl_export_unsupported: string;
+  stl_export_invalid: string;
+  stl_export_limit: string;
+  stl_export_empty: string;
+
+  animation_failed: string;
+  animation_title: string;
+  animation_clip: string;
+  animation_play: string;
+  animation_pause: string;
+  animation_speed: string;
+  animation_timeline: string;
+
   loading_structure_preview: string;
   loading_model_preview: string;
   loading_model_details: string;
@@ -65,6 +125,13 @@ export interface UiBundle {
   view_on_github: string;
   license_mit: string;
   sidebar_models: string;
+  library_drop: string;
+  library_search: string;
+  library_recent: string;
+  library_no_match: string;
+  library_no_recent: string;
+  scene_wireframe: string;
+  wireframe_limit: string;
   sidebar_empty: string;
   remove_model: string;
   show_in_folder: string;
@@ -90,6 +157,7 @@ export interface UiBundle {
   error_folder_empty: string;
   library_limit: string;
   error_unknown_file_type: string;
+  error_path_unavailable: string;
   error_unsupported_ext: string;
   error_gltf_sidecar_hint: string;
   error_gltfpack_missing: string;
@@ -165,6 +233,10 @@ export interface UiBundle {
   export_model_exporting: string;
   export_model_title: string;
   model_import_notice: string;
+  static_import_notice: string;
+  error_static_import: string;
+  error_static_limit: string;
+  error_static_changed: string;
   error_model_import: string;
   error_model_access_cancelled: string;
   error_model_access_denied: string;

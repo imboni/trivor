@@ -95,7 +95,7 @@ def main():
             page.goto(base + "/thumbnail.html")
             page.wait_for_load_state("networkidle")
             page.wait_for_function("window.trivorThumbnail && window.__messages.some(m => m.type==='boot')", polling=100)
-            for name in ["cube", "meshopt", "draco", "ktx2"]:
+            for name in ["cube", "meshopt", "draco", "ktx2", "texture-budget"]:
                 message = render(page, base, name, "decode-" + name)
                 results[name] = check_image(message, 512, args.output / (name + ".png"))
                 assert page.locator("model-viewer").count() == 0

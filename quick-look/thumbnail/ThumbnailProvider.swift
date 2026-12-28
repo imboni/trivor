@@ -32,10 +32,19 @@ final class ThumbnailProvider: QLThumbnailProvider {
 extension ThumbnailRenderer: ThumbnailRenderOperation {}
 
 private extension ThumbnailQueue {
-    static let shared = ThumbnailQueue { pixels in
-        guard let root = Bundle(for: ThumbnailProvider.self).resourceURL?.appendingPathComponent("web", isDirectory: true) else {
-            throw PreviewFailure.renderFailed
+    static let shared: ThumbnailQueue = {
+        let queue = ThumbnailQueue { pixels in
+            guard let root = Bundle(for: ThumbnailProvider.self).resourceURL?.appendingPathComponent("web", isDirectory: true) else {
+                throw PreviewFailure.renderFailed
+            }
+            return ThumbnailRenderer(pixels: pixels, resourceRoot: root)
         }
-        return ThumbnailRenderer(pixels: pixels, resourceRoot: root)
-    }
+        // The queue and monitor share the lifetime of the extension process.
+        let monitor = PreviewMemoryPressureMonitor.shared
+        queue.setCriticalMemoryPressure(monitor.state == .critical)
+        _ = monitor.observe { [weak queue] pressure in
+            queue?.setCriticalMemoryPressure(pressure == .critical)
+        }
+        return queue
+    }()
 }

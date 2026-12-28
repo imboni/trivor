@@ -1,11 +1,16 @@
 import type { SceneGuideSyncOptions } from "./scene-guides";
-import { captureCutoutFrameOffscreen } from "./cutout-display-capture";
+import { captureCutoutFrameOffscreen, type CutoutCaptureOptions } from "./cutout-display-capture";
 import { type ModelViewerCaptureHost } from "./model-scene-access";
 
 export type CutoutExportOptions = {
   paddingPx: number;
   maxLongEdge: number;
   includeShadow: boolean;
+  autoFit: boolean;
+  angle?: number;
+  includeGuides: boolean;
+  crop: "silhouette" | "viewport";
+  background: string | null;
   alphaThreshold: number;
   superSampling: 1 | 2;
 };
@@ -14,6 +19,10 @@ export const DEFAULT_CUTOUT_OPTIONS: CutoutExportOptions = {
   paddingPx: 16,
   maxLongEdge: 2048,
   includeShadow: false,
+  autoFit: false,
+  includeGuides: false,
+  crop: "silhouette",
+  background: null,
   alphaThreshold: 1,
   superSampling: 2,
 };
@@ -38,6 +47,7 @@ export type CutoutExportContext = {
   getPresentation: () => boolean;
   setPresentation: (enabled: boolean) => void;
   options?: CutoutExportOptions;
+  pose?: CutoutCaptureOptions["pose"];
 };
 
 export type CutoutAlphaBounds = Bounds;
@@ -76,6 +86,8 @@ export function computeCutoutRenderScale(
 
 export async function exportCutoutPng(ctx: CutoutExportContext): Promise<Uint8Array> {
   const options = { ...DEFAULT_CUTOUT_OPTIONS, ...ctx.options };
+  const viewport = options.crop === "viewport";
+  if (viewport) options.paddingPx = 0;
   if (
     !Number.isInteger(options.maxLongEdge) || options.maxLongEdge < 1 ||
     options.maxLongEdge > 4096 || !Number.isInteger(options.paddingPx) ||
@@ -86,10 +98,16 @@ export async function exportCutoutPng(ctx: CutoutExportContext): Promise<Uint8Ar
     throw new CutoutExportError("too_large");
   }
 
-  const measure = await captureCutoutFrameOffscreen(ctx.mv, {
+  const captureOptions = {
+    pose: ctx.pose ?? {},
     includeShadow: options.includeShadow,
-  });
-  const bounds1x = findCutoutAlphaBounds(
+    includeGuides: options.includeGuides,
+    autoFit: options.autoFit,
+    angle: options.angle,
+  };
+  const measure = await captureCutoutFrameOffscreen(ctx.mv, captureOptions);
+  const whole = (image: ImageData) => ({ minX: 0, minY: 0, maxX: image.width - 1, maxY: image.height - 1 });
+  const bounds1x = viewport ? whole(measure) : findCutoutAlphaBounds(
     measure.data, measure.width, measure.height, options.alphaThreshold,
   );
   if (!bounds1x) throw new CutoutExportError("empty");
@@ -112,16 +130,16 @@ export async function exportCutoutPng(ctx: CutoutExportContext): Promise<Uint8Ar
     options.maxLongEdge,
   );
   const capture = await captureCutoutFrameOffscreen(ctx.mv, {
-    includeShadow: options.includeShadow,
+    ...captureOptions,
     renderScale: renderScale * options.superSampling,
     region,
   });
-  const bounds = findCutoutAlphaBounds(
+  const bounds = viewport ? whole(capture) : findCutoutAlphaBounds(
     capture.data, capture.width, capture.height, options.alphaThreshold,
   );
   if (!bounds) throw new CutoutExportError("empty");
 
-  const output = cropScaleToPngCanvas(capture, bounds, options.paddingPx, options.maxLongEdge);
+  const output = cropScaleToPngCanvas(capture, bounds, options.paddingPx, options.maxLongEdge, options.background);
   try {
     return await canvasToPngBytes(output);
   } finally {
@@ -134,6 +152,7 @@ function cropScaleToPngCanvas(
   bounds: Bounds,
   paddingPx: number,
   maxLongEdge: number,
+  background: string | null,
 ): HTMLCanvasElement {
   const cropW = bounds.maxX - bounds.minX + 1;
   const cropH = bounds.maxY - bounds.minY + 1;
@@ -143,20 +162,52 @@ function cropScaleToPngCanvas(
   const out = document.createElement("canvas");
   out.width = drawW + paddingPx * 2;
   out.height = drawH + paddingPx * 2;
-  const ctx = out.getContext("2d");
+  // WebKit can swap red and blue on individual strips when compositing
+  // accelerated canvases. Both surfaces are written/read by the CPU.
+  const ctx = out.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new CutoutExportError("empty");
 
-  // Copy only the alpha crop, avoiding a second canvas the size of the viewport.
+  // Composite only after measuring alpha so a solid fill never expands the trim.
+  if (background && /^#[a-f0-9]{6}$/i.test(background)) {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, out.width, out.height);
+  }
+
+  // A full 8192² scratch canvas would add 256 MiB on top of the readback.
+  // Use overlapping strips with integer destination edges and one global
+  // transform. The overlap lets the filter read past every interior seam.
   const scratch = document.createElement("canvas");
+  const rows = Math.max(1, Math.floor(4_194_304 / cropW * drawH / cropH));
   scratch.width = cropW;
-  scratch.height = cropH;
+  scratch.height = Math.min(cropH, Math.ceil(rows * cropH / drawH) + 18);
   try {
-    const scratchCtx = scratch.getContext("2d");
+    const scratchCtx = scratch.getContext("2d", { willReadFrequently: true });
     if (!scratchCtx) throw new CutoutExportError("empty");
-    scratchCtx.putImageData(source, -bounds.minX, -bounds.minY);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(scratch, 0, 0, cropW, cropH, paddingPx, paddingPx, drawW, drawH);
+    if (scratch.height === cropH) {
+      scratchCtx.putImageData(source, -bounds.minX, -bounds.minY);
+      ctx.drawImage(scratch, 0, 0, cropW, cropH, paddingPx, paddingPx, drawW, drawH);
+    } else {
+      for (let y = 0; y < drawH; y += rows) {
+        const end = Math.min(y + rows, drawH);
+        const startPx = Math.max(0, Math.floor(y * cropH / drawH) - 8);
+        const endPx = Math.min(cropH, Math.ceil(end * cropH / drawH) + 8);
+        const height = endPx - startPx;
+        scratchCtx.putImageData(source, -bounds.minX, -bounds.minY - startPx,
+          bounds.minX, bounds.minY + startPx, cropW, height);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(paddingPx, paddingPx + y, drawW, end - y);
+        ctx.clip();
+        ctx.drawImage(scratch, 0, 0, cropW, height,
+          paddingPx, paddingPx + startPx * drawH / cropH, drawW, height * drawH / cropH);
+        ctx.restore();
+      }
+    }
+  } catch (error) {
+    out.width = out.height = 0;
+    throw error;
   } finally {
     scratch.width = scratch.height = 0;
   }

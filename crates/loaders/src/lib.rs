@@ -2,6 +2,8 @@
 
 mod asset_uri;
 mod cache;
+mod converted_import;
+mod export_guard;
 mod folder;
 mod gltf_export;
 mod gltf_import;
@@ -12,8 +14,10 @@ mod gltf_optimize;
 mod gltf_pack;
 mod gltf_process;
 mod gltf_structure;
+mod gltf_textures;
 mod limits;
 mod model_assets;
+mod stl_export;
 mod stl_glb;
 mod viewer_prepare;
 
@@ -88,7 +92,9 @@ pub fn clear_viewer_cache() -> Result<u64, LoadError> {
 use thiserror::Error;
 use trivor_core::SceneSummary;
 
-pub use folder::list_models_in_folder;
+pub use converted_import::{begin_static_import, finish_static_import, StaticImport};
+pub use export_guard::save_cutout_png;
+pub use folder::{list_models_in_folder, MODEL_EXTENSIONS};
 pub use gltf_export::{export_model_glb, export_model_gltf};
 pub use gltf_inspect::{
     PREVIEW_OPTIMIZE_BYTES, VIEWER_HARD_MAX_BYTES, VIEWER_HARD_MAX_TRIANGLES,
@@ -103,6 +109,7 @@ pub use gltf_pack::resolve_viewer_model;
 pub use gltf_process::shutdown_model_processes;
 pub use limits::{file_size, format_bytes};
 pub use model_assets::{ensure_model_assets_readable, ensure_model_assets_readable_cancellable};
+pub use stl_export::{export_model_obj, export_model_stl};
 pub use viewer_prepare::{prepare_viewer_model, PreparedViewerModel, ViewerDetail};
 
 #[derive(Debug, Error)]
@@ -122,6 +129,14 @@ pub fn load_scene_summary(
     path: &Path,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<SceneSummary, LoadError> {
+    load_summary_inner(path, &std::sync::atomic::AtomicBool::new(false), progress)
+}
+
+fn load_summary_inner(
+    path: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<SceneSummary, LoadError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -130,9 +145,8 @@ pub fn load_scene_summary(
 
     match ext.as_str() {
         "glb" | "gltf" => inspect_gltf_summary(path, progress),
-        "obj" | "stl" => {
-            viewer_prepare::reject_large_legacy_import(path)?;
-            gltf_import::load_imported_scene_summary(path, &ext, progress)
+        "obj" | "stl" | "ply" | "fbx" | "dae" => {
+            gltf_import::load_imported_scene_summary(path, &ext, cancelled, progress)
         }
         other => Err(LoadError::UnsupportedFormat(other.into())),
     }
@@ -159,7 +173,7 @@ pub fn load_scene_summary_cancellable(
         }
         Ok(summary)
     } else {
-        let summary = load_scene_summary(path, progress)?;
+        let summary = load_summary_inner(path, cancelled, progress)?;
         gltf_optimize::check_cancelled(path, cancelled)?;
         Ok(summary)
     }

@@ -1,3 +1,4 @@
+import { dracoAssets } from "./draco-assets.mjs";
 import { copyFileSync, cpSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -54,12 +55,9 @@ export async function buildQuickLookWeb({ root = projectRoot, outDir } = {}) {
   }
   const draco = path.join(destination, "decoders/draco");
   mkdirSync(draco, { recursive: true });
-  for (const name of ["draco_decoder.js", "draco_decoder.wasm", "draco_wasm_wrapper.js"]) {
-    copyFileSync(path.join(root, "node_modules/three/examples/jsm/libs/draco/gltf", name), path.join(draco, name));
+  for (const [name, source] of dracoAssets(root)) {
+    copyFileSync(source, path.join(draco, name));
   }
-  copyFileSync(path.join(root, "node_modules/three/examples/jsm/libs/draco/README.md"), path.join(draco, "README.md"));
-  // Draco and Basis both use the unmodified Apache-2.0 license text.
-  copyFileSync(path.join(root, "public/decoders/basis/LICENSE"), path.join(draco, "LICENSE"));
   return destination;
 }
 

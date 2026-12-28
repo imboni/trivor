@@ -5,7 +5,7 @@ import QuickLookThumbnailing
 // This command asks the OS for its real registered provider. It rejects fallback
 // file-type icons even if those icons happen to contain nontransparent pixels.
 guard CommandLine.arguments.count >= 2 else {
-    fputs("Usage: TrivorThumbnailGeneratorTests /path/model.glb [pixels=256] [scale=1] [output-directory]\n", stderr)
+    fputs("Usage: TrivorThumbnailGeneratorTests /path/model.{glb,gltf} [pixels=256] [scale=1] [output-directory]\n", stderr)
     exit(2)
 }
 let file = URL(fileURLWithPath: CommandLine.arguments[1])

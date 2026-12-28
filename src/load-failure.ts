@@ -27,6 +27,17 @@ function isTechnicalViewerError(message: string): boolean {
 }
 
 export function localizeBackendLoadError(raw: string, ui: UiBundle): string | null {
+  if (/^(?:(?:STL|OBJ)_EXPORT_INVALID:)?MODEL_EXPORT_PROTECTED$/.test(raw)) return ui.model_export_protected;
+  const mesh = /^(STL|OBJ)_EXPORT_(UNSUPPORTED|INVALID|LIMIT|EMPTY)(?::|$)/.exec(raw);
+  if (mesh) {
+    const obj = mesh[1] === "OBJ";
+    switch (mesh[2]) {
+      case "UNSUPPORTED": return obj ? ui.obj_export_unsupported : ui.stl_export_unsupported;
+      case "INVALID": return obj ? ui.obj_export_invalid : ui.stl_export_invalid;
+      case "LIMIT": return obj ? ui.obj_export_limit : ui.stl_export_limit;
+      case "EMPTY": return ui.stl_export_empty;
+    }
+  }
   if (raw === "MODEL_ASSETS_ACCESS_CANCELLED") return ui.error_model_access_cancelled;
   const denied = "MODEL_ASSETS_ACCESS_DENIED:";
   if (raw.startsWith(denied)) {
@@ -34,6 +45,9 @@ export function localizeBackendLoadError(raw: string, ui: UiBundle): string | nu
   }
   if (raw.startsWith("IMPORT_FAILED:")) return ui.error_model_import;
   switch (raw) {
+    case "STATIC_IMPORT_INVALID": return ui.error_static_import;
+    case "STATIC_IMPORT_LIMIT": return ui.error_static_limit;
+    case "STATIC_IMPORT_CHANGED": return ui.error_static_changed;
     case "MODEL_PREPARATION_CANCELLED": return ui.error_model_preparation_cancelled;
     case "MODEL_PREPARATION_LARGE_FORMAT_UNSUPPORTED": return ui.error_model_large_format;
     case "MODEL_PREPARATION_UNSUPPORTED_DRACO": return ui.error_model_draco_preview;

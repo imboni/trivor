@@ -21,12 +21,26 @@ pub(crate) fn io_error(path: &Path, error: std::io::Error) -> LoadError {
     }
 }
 
+// Check the type before open: a directory can be opened for read on Unix
+// and a named pipe can indefinitely block the shared access gate.
+fn check_file(path: &Path) -> Result<(), LoadError> {
+    let meta = std::fs::metadata(path).map_err(|error| io_error(path, error))?;
+    if !meta.is_file() {
+        return Err(crate::asset_uri::parse_error(
+            path,
+            "expected a regular file",
+        ));
+    }
+    File::open(path).map_err(|error| io_error(path, error))?;
+    Ok(())
+}
+
 /// Opens the model and every local material, texture and buffer dependency.
 /// Metadata alone is insufficient: macOS can allow stat() but deny File::open().
 pub fn ensure_model_assets_readable(source: &Path) -> Result<(), LoadError> {
-    File::open(source).map_err(|error| io_error(source, error))?;
+    check_file(source)?;
     for path in crate::cache::referenced_paths(source)? {
-        File::open(&path).map_err(|error| io_error(&path, error))?;
+        check_file(&path)?;
     }
     Ok(())
 }
@@ -38,7 +52,7 @@ pub fn ensure_model_assets_readable_cancellable(
     cancelled: &AtomicBool,
 ) -> Result<(), LoadError> {
     crate::gltf_optimize::check_cancelled(source, cancelled)?;
-    File::open(source).map_err(|error| io_error(source, error))?;
+    check_file(source)?;
     let source = source
         .canonicalize()
         .map_err(|error| io_error(source, error))?;
@@ -49,15 +63,12 @@ pub fn ensure_model_assets_readable_cancellable(
         .to_ascii_lowercase();
     let paths = match extension.as_str() {
         "glb" | "gltf" => crate::gltf_inspect::external_paths_cancellable(&source, cancelled)?,
-        "obj" | "stl" => {
-            crate::viewer_prepare::reject_large_legacy_import(&source)?;
-            crate::cache::referenced_paths(&source)?
-        }
+        "obj" | "stl" => crate::viewer_prepare::legacy_viewer_paths(&source, cancelled)?,
         _ => crate::cache::referenced_paths(&source)?,
     };
     for path in paths {
         crate::gltf_optimize::check_cancelled(&source, cancelled)?;
-        File::open(&path).map_err(|error| io_error(&path, error))?;
+        check_file(&path)?;
     }
     crate::gltf_optimize::check_cancelled(&source, cancelled)
 }
@@ -156,6 +167,31 @@ mod tests {
         assert!(
             matches!(crate::cache::cache_key(&obj, "obj-test"), Err(LoadError::PermissionDenied { path }) if path == mtl)
         );
+    }
+
+    #[test]
+    fn access_preflight_rejects_non_file_models_and_dependencies() {
+        let dir = TempDir::new();
+        let source = dir.0.join("model.gltf");
+        let folder = dir.0.join("folder.bin");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            &source,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"folder.bin","byteLength":4}]}"#,
+        )
+        .unwrap();
+        for path in [&folder, &source] {
+            for error in [
+                ensure_model_assets_readable(path).unwrap_err(),
+                ensure_model_assets_readable_cancellable(path, &AtomicBool::new(false))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("expected a regular file"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

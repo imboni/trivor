@@ -12,7 +12,7 @@ const cache = path.join(root, "src-tauri/.bundle/swift-module-cache");
 mkdirSync(cache, { recursive: true });
 try {
   const binary = path.join(temporary, "validation");
-  const sources = ["PreviewDocument.swift", "PreviewEnvironment.swift", "PreviewTaskDelivery.swift", "Tests/main.swift"];
+  const sources = ["PreviewDocument.swift", "GltfSnapshot.swift", "PreviewEnvironment.swift", "PreviewTaskDelivery.swift", "Tests/main.swift"];
   const build = spawnSync("/usr/bin/xcrun", ["swiftc", "-swift-version", "5", "-target", `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macos13.0`,
     "-module-cache-path", cache, "-framework", "Metal", ...sources.map((name) => path.join(root, "quick-look/native", name)), "-o", binary], { stdio: "inherit" });
   if (build.error || build.status !== 0) throw build.error ?? new Error("Native Quick Look test compilation failed.");

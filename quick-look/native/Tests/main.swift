@@ -109,6 +109,23 @@ func profileAndLimitTests() throws {
         word(&data, at: 12, length)
         return data
     }
+    func withChunks(_ types: [Int]) -> Data {
+        var data = valid
+        for type in types {
+            data.append(Data(count: 8))
+            word(&data, at: data.count - 4, type)
+        }
+        word(&data, at: 8, data.count)
+        return data
+    }
+    try PreviewDocument.validate(withChunks(Array(repeating: 42, count: 16)))
+    checks += 1
+    reject(.invalid, "native chunk count must fit the browser guard") {
+        try PreviewDocument.validate(withChunks(Array(repeating: 42, count: 17)))
+    }
+    reject(.invalid, "BIN must directly follow JSON") {
+        try PreviewDocument.validate(withChunks([42, 0x004E4942]))
+    }
     let largeJSON = paddedJSON(5 * mib)
     try PreviewDocument.validate(largeJSON, profile: .preview)
     checks += 1
@@ -211,6 +228,118 @@ func profileAndLimitTests() throws {
     expect(PreviewLimitFailure(bridge: malformed) == nil, "ignore limit attached to unrelated error code")
 }
 try profileAndLimitTests()
+
+func gltfSnapshotTests() throws {
+    typealias Object = [String: Any]
+    let mib = 1024 * 1024
+    let manager = FileManager.default
+    let directory = manager.temporaryDirectory.appendingPathComponent("trivor-gltf-tests-\(UUID().uuidString)", isDirectory: true)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("模型 # 50%.GLTF")
+    let binary = directory.appendingPathComponent("面 # 50%.bin")
+    let uri = "./%E9%9D%A2%20%23%2050%25.bin"
+    let embedded = "data:application/octet-stream;base64,AQID"
+    let asset: Object = ["asset": ["version": "2.0"]]
+    @discardableResult func write(_ fields: Object) throws -> Int {
+        let bytes = try JSONSerialization.data(withJSONObject: asset.merging(fields) { _, new in new })
+        try bytes.write(to: file)
+        return bytes.count
+    }
+    func buffer(_ name: Any, length: Any = 3) -> Object { ["buffers": [["uri": name, "byteLength": length]]] }
+    func unpack(_ document: PreviewDocument) throws -> (Object, Data) {
+        let data = document.data
+        let size = data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self))) }
+        let object = try JSONSerialization.jsonObject(with: data.subdata(in: 20..<(20 + size))) as! Object
+        return (object, Data(data.dropFirst(28 + size)))
+    }
+    func sparse(_ url: URL, _ size: Int) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(size))
+        try handle.close()
+    }
+    try write(buffer(embedded))
+    let document = try PreviewDocument.read(file)
+    expect(document.name == file.lastPathComponent, "preserve glTF display name")
+    let (selfContained, bytes) = try unpack(document)
+    expect(bytes == Data([1, 2, 3, 0]), "embedded data and BIN alignment")
+    expect(selfContained["buffers"] as? [[String: Int]] == [["byteLength": 3]], "remove embedded URI")
+    try Data([4, 5, 6, 7]).write(to: binary)
+    try Data([9, 10]).write(to: directory.appendingPathComponent("test image.png"))
+    try write(["buffers": [["uri": embedded, "byteLength": 3], ["uri": uri, "byteLength": 4]],
+               "bufferViews": [["buffer": 1, "byteOffset": 1, "byteLength": 3]],
+               "images": [["uri": "data:image/jpeg;base64,CA=="], ["uri": "test%20image.png"]]])
+    let (packed, combined) = try unpack(PreviewDocument.read(file, profile: .preview))
+    expect(combined == Data([1,2,3,0,4,5,6,7,8,0,0,0,9,10,0,0]), "aligned data, sibling BIN and texture bytes")
+    let views = packed["bufferViews"] as! [[String: Int]]
+    expect(views.map { $0["byteOffset"] } == [5, 8, 12] && views.allSatisfy { $0["buffer"] == 0 }, "remap buffer and image offsets")
+    let images = packed["images"] as! [Object]
+    expect(images.map { $0["mimeType"] as? String } == ["image/jpeg", "image/png"] && images.allSatisfy { $0["uri"] == nil }, "images use MIME and views")
+    expect(images.map { $0["bufferView"] as? Int } == [1,2], "image indices follow existing views")
+    let original = try Data(contentsOf: binary)
+    expect(original == Data([4,5,6,7]), "sibling unaffected")
+
+    let meshopt = "EXT_meshopt_compression"
+    var compressed: Object = ["extensionsRequired": [meshopt],
+        "buffers": [["uri": embedded, "byteLength": 3], ["uri": uri, "byteLength": 4], ["byteLength": 64]],
+        "bufferViews": [["buffer": 2, "byteLength": 64, "extensions": [meshopt: ["buffer": 1, "byteLength": 4]]]]]
+    try write(compressed)
+    let (mesh, _) = try unpack(PreviewDocument.read(file))
+    let fallback = (mesh["buffers"] as! [Object])[1]
+    let meshView = (mesh["bufferViews"] as! [Object])[0]
+    let packedView = (meshView["extensions"] as! [String: Object])[meshopt]!
+    expect(meshView["buffer"] as? Int == 1 && (fallback["extensions"] as? [String: [String: Bool]])?[meshopt]?["fallback"] == true, "virtual fallback preserved")
+    expect(packedView["buffer"] as? Int == 0 && packedView["byteOffset"] as? Int == 4, "compressed data remapped")
+    compressed["bufferViews"] = [["buffer": 2, "byteLength": 64, "extensions": [meshopt: ["buffer": 1, "byteLength": 5]]]]
+    try write(compressed)
+    reject(.invalid, "bad compressed range") { _ = try PreviewDocument.read(file) }
+
+    try Data("{".utf8).write(to: file)
+    reject(.invalid, "truncated glTF JSON") { _ = try PreviewDocument.read(file) }
+    for value: Any in [true, 0, -1, 4, 1.25, "3", 1e30] {
+        try write(buffer(embedded, length: value))
+        reject(.invalid, "malformed or mismatched byteLength \(value)") { _ = try PreviewDocument.read(file) }
+    }
+    for fields: Object in [buffer(false), buffer("data:application/gltf-buffer;base64,@@@@"),
+        ["buffers": [["byteLength": 3]]], ["bufferViews": [["buffer": 0, "byteLength": 1]]],
+        ["images": [["uri": "test%20image.png", "mimeType": "image/jpeg"]]],
+        ["images": [["uri": "data:image/png;base64,AAAA"], ["bufferView": 0, "mimeType": "image/png"]]],
+        ["images": [["uri": "data:image/png;base64,AAAA", "bufferView": 0]]]] {
+        try write(fields)
+        reject(.invalid, "invalid glTF resource \(fields)") { _ = try PreviewDocument.read(file) }
+    }
+    try write(["images": [["uri": "data:image/svg+xml;base64,AAAA"]]])
+    reject(.unsupported, "unsupported image type") { _ = try PreviewDocument.read(file) }
+    try write(buffer("missing.bin"))
+    reject(.missingSidecar, "missing or inaccessible sibling") { _ = try PreviewDocument.read(file) }
+    expect(PreviewFailure.missingSidecar.message(locale: "en").contains("Trivor") && PreviewFailure.missingSidecar.message(locale: "zh").contains("文件夹"), "localized access guidance")
+    try manager.createSymbolicLink(at: directory.appendingPathComponent("alias.bin"), withDestinationURL: binary)
+    try manager.createDirectory(at: directory.appendingPathComponent("folder.bin"), withIntermediateDirectories: false)
+    for name in ["../file.bin", "sub/file.bin", "%2e%2e%2ffile.bin", "..%5cfile.bin", "..%2F%CC%81file.bin", "%00.bin",
+                 "/tmp/a.bin", "file:///file.bin", "https://example.invalid/file.bin", "//example.invalid/file.bin",
+                 "blob:foo.bin", "foo.bin?version.bin", "foo#fragment.bin", "secret.txt", "alias.bin", "folder.bin"] {
+        try write(buffer(name))
+        reject(.externalResources, "forbidden resource \(name)") { _ = try PreviewDocument.read(file) }
+    }
+    try sparse(binary, 64 * mib)
+    let sourceSize = try write(buffer(uri, length: 64 * mib))
+    rejectLimit(.file, actual: sourceSize + 64 * mib, limit: 64 * mib, "aggregate file cap before sidecar read") {
+        _ = try PreviewDocument.read(file)
+    }
+    try sparse(file, 4 * mib + 1)
+    rejectLimit(.json, actual: 4 * mib + 1, limit: 4 * mib, "glTF source cap before JSON parsing") {
+        _ = try PreviewDocument.read(file)
+    }
+    try sparse(binary, 3 * mib)
+    try write(buffer(uri, length: 3 * mib))
+    var probes = 0
+    let source = try Data(contentsOf: file)
+    var packer = GltfSnapshot(source: file, limits: PreviewBudgetSnapshot.thumbnail.limits)
+    reject(.cancelled, "stop an in-progress sibling read") {
+        _ = try packer.pack(source, isCancelled: { probes += 1; return probes == 6 })
+    }
+}
+try gltfSnapshotTests()
 
 func adaptiveBudgetTests() throws {
     let mib = 1024 * 1024
@@ -344,5 +473,26 @@ transfer.send(taskID, data: Data(), response: {
     transfer.cancelAll()
 }, receive: { _ in events.append("unexpected chunk") }, finish: { events.append("unexpected finish") })
 expect(events == ["response"], "empty resource still respects reentrant cancellation")
+
+// Multiple main-queue turns keep the host responsive during big model loads.
+let largePayload = Data(repeating: 0x1B, count: 3 * 1024 * 1024 + 11)
+var finished = false
+var firstTurnBytes = 0
+received = Data()
+transfer.begin(taskID)
+DispatchQueue.main.async {
+    firstTurnBytes = received.count
+    transfer.stop(taskID)
+}
+transfer.send(taskID, data: largePayload, response: {}, receive: { received.append($0) }, finish: { finished = true })
+RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+expect(firstTurnBytes > 0 && firstTurnBytes < largePayload.count, "large transfers yield to queued main-thread events")
+expect(received.count == firstTurnBytes && !finished, "stop between batches suppresses further callbacks")
+received = Data()
+transfer.begin(taskID)
+transfer.send(taskID, data: largePayload, response: {}, receive: { received.append($0) }, finish: { finished = true })
+let transferDeadline = Date().addingTimeInterval(2)
+while !finished && Date() < transferDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+expect(finished && received == largePayload, "large transfers arrive unchanged across batches")
 
 print("Quick Look native validation: \(checks) checks passed")

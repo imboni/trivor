@@ -2,7 +2,7 @@ import Foundation
 import CoreFoundation
 
 enum PreviewFailure: String, Error {
-    case tooLarge, invalid, externalResources, unsupported, renderFailed, timedOut, unreadable, cancelled, memoryPressure
+    case tooLarge, invalid, externalResources, missingSidecar, unsupported, renderFailed, timedOut, unreadable, cancelled, memoryPressure
 
     func message(locale: String) -> String {
         let chinese = locale.lowercased().hasPrefix("zh")
@@ -10,11 +10,13 @@ enum PreviewFailure: String, Error {
         case .tooLarge:
             return chinese ? "此模型超出快速预览的大小或复杂度限制。请用 Trivor 打开。" : "This model exceeds the size or complexity limit for Quick Look. Open it in Trivor."
         case .externalResources:
-            return chinese ? "此模型引用了外部资源。请用 Trivor 打开，或先导出为自包含 GLB。" : "This model references external resources. Open it in Trivor, or export a self-contained GLB first."
+            return chinese ? "此模型引用了快速预览不支持的外部资源。请用 Trivor 打开，或先导出为自包含 GLB。" : "Quick Look cannot load these external resources. Open the model in Trivor, or export a self-contained GLB first."
+        case .missingSidecar:
+            return chinese ? "无法读取 glTF 引用的文件。请确认缓冲区和贴图已下载到模型所在目录，或用 Trivor 打开并授权访问文件夹。" : "Quick Look cannot read a glTF resource. Check that the buffers and textures are downloaded beside the model, or open it in Trivor and allow access to the folder."
         case .unsupported:
             return chinese ? "快速预览暂不支持此模型的内容。请用 Trivor 打开。" : "Quick Look does not support this model's content yet. Open it in Trivor."
         case .invalid:
-            return chinese ? "无法读取此 GLB 模型，文件可能已损坏或不完整。" : "This GLB model could not be read. The file may be damaged or incomplete."
+            return chinese ? "无法读取此 GLB 或 glTF 模型，文件可能已损坏或不完整。" : "This GLB or glTF model could not be read. The file may be damaged or incomplete."
         case .timedOut:
             return chinese ? "快速预览准备时间过长。请用 Trivor 打开此模型。" : "The preview took too long to prepare. Open this model in Trivor."
         case .unreadable:
@@ -102,7 +104,7 @@ enum PreviewLimitMetric: String, CaseIterable {
     func label(chinese: Bool) -> String {
         switch self {
         case .file: return chinese ? "文件大小" : "File size"
-        case .json: return chinese ? "GLB JSON 大小" : "GLB JSON size"
+        case .json: return chinese ? "JSON 数据大小" : "JSON size"
         case .geometry: return chinese ? "解码后的几何数据" : "Decoded geometry"
         case .textures: return chinese ? "解码后的纹理（含 mipmap）" : "Decoded textures (including mipmaps)"
         case .decoded: return chinese ? "解码后的几何与纹理合计" : "Combined decoded geometry and textures"
@@ -193,7 +195,8 @@ struct PreviewDocument {
 
     static func read(_ url: URL, budget: PreviewBudgetSnapshot, isCancelled: () -> Bool = { false }) throws -> PreviewDocument {
         if isCancelled() { throw PreviewFailure.cancelled }
-        guard url.isFileURL, url.pathExtension.lowercased() == "glb" else { throw PreviewFailure.unsupported }
+        let format = url.pathExtension.lowercased()
+        guard url.isFileURL, format == "glb" || format == "gltf" else { throw PreviewFailure.unsupported }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -205,8 +208,9 @@ struct PreviewDocument {
             if isCancelled() { throw PreviewFailure.cancelled }
             guard values.isRegularFile == true else { throw PreviewFailure.unreadable }
             guard let size = values.fileSize, size >= 0 else { throw PreviewFailure.unreadable }
-            let maximumBytes = budget.limits.file
-            guard size <= maximumBytes else { throw PreviewLimitFailure(metric: .file, actual: size, limit: maximumBytes) }
+            let maximumBytes = format == "gltf" ? budget.limits.json : budget.limits.file
+            let metric: PreviewLimitMetric = format == "gltf" ? .json : .file
+            guard size <= maximumBytes else { throw PreviewLimitFailure(metric: metric, actual: size, limit: maximumBytes) }
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             if isCancelled() { throw PreviewFailure.cancelled }
@@ -219,11 +223,15 @@ struct PreviewDocument {
                 if isCancelled() { throw PreviewFailure.cancelled }
                 if chunk.isEmpty { break }
                 guard data.count + chunk.count <= maximumBytes else {
-                    throw PreviewLimitFailure(metric: .file, actual: data.count + chunk.count, limit: maximumBytes)
+                    throw PreviewLimitFailure(metric: metric, actual: data.count + chunk.count, limit: maximumBytes)
                 }
                 data.append(chunk)
             }
             if isCancelled() { throw PreviewFailure.cancelled }
+            if format == "gltf" {
+                var packer = GltfSnapshot(source: url, limits: budget.limits)
+                data = try packer.pack(data, isCancelled: isCancelled)
+            }
             try validate(data, budget: budget)
             if isCancelled() { throw PreviewFailure.cancelled }
             return PreviewDocument(data: data, name: url.lastPathComponent)
@@ -251,17 +259,17 @@ struct PreviewDocument {
         guard word(data, 16) == 0x4E4F534A, jsonLength > 0,
               jsonLength % 4 == 0, jsonLength <= data.count - 20 else { throw PreviewFailure.invalid }
         var cursor = 20 + jsonLength
-        var sawBinary = false
+        var chunkCount = 0
         while cursor < data.count {
-            guard data.count - cursor >= 8 else { throw PreviewFailure.invalid }
+            // Match the browser guard. Avoid scanning an entire large file
+            // made up of empty extension chunks that it cannot accept.
+            chunkCount += 1
+            guard chunkCount <= 16, data.count - cursor >= 8 else { throw PreviewFailure.invalid }
             let count = Int(word(data, cursor))
             let type = word(data, cursor + 4)
             guard count % 4 == 0, count <= data.count - cursor - 8,
                   type != 0x4E4F534A else { throw PreviewFailure.invalid }
-            if type == 0x004E4942 {
-                guard !sawBinary else { throw PreviewFailure.invalid }
-                sawBinary = true
-            }
+            if type == 0x004E4942 && chunkCount != 1 { throw PreviewFailure.invalid }
             cursor += 8 + count
         }
         let jsonData = data.subdata(in: 20..<(20 + jsonLength))

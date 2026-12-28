@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-site-version="0.5.0">
+<html lang="en" data-theme="dark" data-site-version="0.6.0">
   <head>
     <meta charset="UTF-8" />
     <script>
@@ -12,11 +12,11 @@
       })();
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Trivor 0.5.0 for macOS: Finder GLB previews and thumbnails, adaptive preview capacity, progressive model loading, and transparent PNG export." />
+    <meta name="description" content="Trivor 0.6.0 for macOS. Play GLB and glTF animations, inspect seven 3D formats, preview in Finder and export PNG, OBJ or STL." />
     <meta property="og:title" content="Trivor — macOS 3D Model Viewer" />
-    <meta property="og:description" content="Trivor 0.5.0 for macOS: Finder GLB previews and thumbnails, adaptive preview capacity, progressive model loading, and transparent PNG export." />
+    <meta property="og:description" content="Trivor 0.6.0 for macOS. Play GLB and glTF animations, inspect seven 3D formats, preview in Finder and export PNG, OBJ or STL." />
     <meta property="og:type" content="website" />
-    <meta property="og:image" id="og-image" content="assets/screenshot-dark.png" />
+    <meta property="og:image" id="og-image" content="assets/screenshot-dark.png?v=0.6.0" />
     <meta name="theme-color" id="theme-color" content="#121316" />
     <title>Trivor — macOS 3D Model Viewer</title>
     <link rel="icon" href="assets/logo.png" type="image/png" />
@@ -26,7 +26,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:ital,wght@0,400;0,500;1,400&family=Noto+Serif+SC:wght@400;500&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=0.5.0" />
+    <link rel="stylesheet" href="styles.css?v=0.6.0" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" class="icon-sprite" aria-hidden="true">
@@ -87,10 +87,10 @@
               <a class="btn btn-primary" href="https://github.com/imboni/trivor/releases/latest" data-href="releases" data-i18n="download">Download for macOS</a>
             </div>
             <p class="hero-release">
-              <a href="https://github.com/imboni/trivor/releases/tag/v0.5.0" data-href="release-notes" data-i18n="releaseNotes">New in 0.5.0 · Finder previews &amp; thumbnails</a>
+              <a href="https://github.com/imboni/trivor/releases/tag/v0.6.0" data-href="release-notes" data-i18n="releaseNotes">New in 0.6.0 · Animation &amp; export</a>
             </p>
             <p class="hero-meta" data-i18n="heroMeta">macOS 13+ · Apple Silicon &amp; Intel · Free</p>
-            <p class="hero-desc" data-i18n="heroDesc">Inspect 3D models in a lightweight Mac app, or press Space in Finder for an interactive GLB preview. Keep your assets local.</p>
+            <p class="hero-desc" data-i18n="heroDesc">Open a model or folder in one dialog. Explore the details, play an animation and save the frame you want. Your models stay on your Mac.</p>
             <p class="hero-quote" data-i18n="heroQuote">Blank as paper—awaiting the stroke of mountains.</p>
             <nav class="page-links" aria-label="Sections">
               <a href="#features" data-i18n="linkFeatures">Features</a>
@@ -105,26 +105,26 @@
             <div class="preview-frame motion-scroll">
               <div class="preview-media">
                 <picture class="screenshot-picture screenshot--dark">
-                  <source srcset="assets/screenshot-dark.webp" type="image/webp" />
+                  <source srcset="assets/screenshot-dark.webp?v=0.6.0" type="image/webp" />
                   <img
                     class="screenshot"
-                    src="assets/screenshot-dark.png"
+                    src="assets/screenshot-dark.png?v=0.6.0"
                     width="1920"
                     height="1131"
-                    alt="Trivor app window showing a 3D model viewer on macOS"
+                    alt="The Trivor workspace showing a 3D camera, animation timeline and material inspector"
                     data-i18n-alt="screenshotAlt"
                     loading="lazy"
                     decoding="async"
                   />
                 </picture>
                 <picture class="screenshot-picture screenshot--light">
-                  <source srcset="assets/screenshot-light.webp" type="image/webp" />
+                  <source srcset="assets/screenshot-light.webp?v=0.6.0" type="image/webp" />
                   <img
                     class="screenshot"
-                    src="assets/screenshot-light.png"
+                    src="assets/screenshot-light.png?v=0.6.0"
                     width="1920"
                     height="1131"
-                    alt="Trivor app window showing a 3D model viewer on macOS"
+                    alt="The Trivor workspace showing a 3D camera, animation timeline and material inspector"
                     data-i18n-alt="screenshotAlt"
                     loading="lazy"
                     decoding="async"
@@ -145,7 +145,7 @@
                   <svg><use href="#icon-mac" /></svg>
                 </div>
                 <h3 data-i18n="featureMacTitle">Preview right in Finder</h3>
-                <p data-i18n="featureMacDesc">Select a self-contained GLB and press Space to rotate, zoom and fit. See model thumbnails directly in Finder.</p>
+                <p data-i18n="featureMacDesc">Press Space on a GLB or glTF to rotate, zoom and fit the model. Finder also shows thumbnails, with a simplified view for some heavy assets.</p>
               </article>
               <article class="feature-card glass motion-child">
                 <div class="feature-icon" aria-hidden="true">
@@ -158,15 +158,15 @@
                 <div class="feature-icon" aria-hidden="true">
                   <svg><use href="#icon-view" /></svg>
                 </div>
-                <h3 data-i18n="featureViewTitle">Interactive viewing</h3>
-                <p data-i18n="featureViewDesc">Orbit, zoom, and frame models with smooth camera controls.</p>
+                <h3 data-i18n="featureViewTitle">Play, pause, inspect</h3>
+                <p data-i18n="featureViewDesc">Switch GLB or glTF clips, scrub to a pose and play at 0.25× to 2× speed. Turn on wireframe to inspect the mesh.</p>
               </article>
               <article class="feature-card glass motion-child">
                 <div class="feature-icon" aria-hidden="true">
                   <svg><use href="#icon-folder" /></svg>
                 </div>
-                <h3 data-i18n="featureBrowseTitle">Files &amp; folders</h3>
-                <p data-i18n="featureBrowseDesc">Open glTF, GLB, OBJ or STL files, browse folders, and package supported assets as GLB or embedded glTF.</p>
+                <h3 data-i18n="featureBrowseTitle">One library, seven formats</h3>
+                <p data-i18n="featureBrowseDesc">Open GLB, glTF, OBJ and STL or import static PLY, FBX and DAE meshes. Drop folders together and press ⌘F to search.</p>
               </article>
               <article class="feature-card glass motion-child">
                 <div class="feature-icon" aria-hidden="true">
@@ -179,8 +179,8 @@
                 <div class="feature-icon" aria-hidden="true">
                   <svg><use href="#icon-cutout" /></svg>
                 </div>
-                <h3 data-i18n="featureCutoutTitle">Cutout export</h3>
-                <p data-i18n="featureCutoutDesc">Export a transparent PNG from the current view — preview, pan/zoom, then save via the native dialog.</p>
+                <h3 data-i18n="featureCutoutTitle">Take a frame or a mesh</h3>
+                <p data-i18n="featureCutoutDesc">Adjust colors, copy a transparent PNG or save four views. Export GLB, embedded glTF or static geometry as OBJ or STL.</p>
               </article>
             </div>
           </div>
@@ -200,11 +200,11 @@
               </article>
               <article class="faq-item glass motion-child">
                 <h3 class="faq-q" data-i18n="faqQ3">Which file formats are supported?</h3>
-                <p class="faq-a" data-i18n="faqA3">The app opens glTF and GLB, and imports OBJ and STL through conversion. Finder previews and thumbnails support self-contained GLB files only.</p>
+                <p class="faq-a" data-i18n="faqA3">The app opens GLB, glTF, OBJ and STL. Static mesh imports support PLY up to 32 MiB, FBX up to 16 MiB and DAE up to 8 MiB. Finder supports self-contained GLB and glTF with embedded or accessible same-folder resources.</p>
               </article>
               <article class="faq-item glass motion-child">
                 <h3 class="faq-q" data-i18n="faqQ4">What are the system requirements?</h3>
-                <p class="faq-a" data-i18n="faqA4">macOS 13 Ventura or later. The universal app includes Apple Silicon and Intel builds; 0.5.0 was runtime-tested on macOS 27.2 with Apple Silicon.</p>
+                <p class="faq-a" data-i18n="faqA4">macOS 13 Ventura or later. The universal app runs on Apple Silicon and Intel. We tested 0.6.0 on macOS 27.3.1 with Apple Silicon.</p>
               </article>
               <article class="faq-item glass motion-child">
                 <h3 class="faq-q" data-i18n="faqQ6">How large can a Finder preview be?</h3>
@@ -212,7 +212,7 @@
               </article>
               <article class="faq-item glass motion-child">
                 <h3 class="faq-q" data-i18n="faqQ7">How do I enable Finder previews?</h3>
-                <p class="faq-a" data-i18n="faqA7">Install Trivor 0.5.0 or later in Applications, select a self-contained GLB and press Space. If disabled, search System Settings for Extensions and enable Trivor GLB Preview and Trivor GLB Thumbnail under Quick Look. Other GLB extensions may affect which preview macOS uses.</p>
+                <p class="faq-a" data-i18n="faqA7">Install Trivor in Applications, select a supported GLB or glTF and press Space. If needed, search System Settings for Extensions and enable Trivor GLB &amp; glTF Preview and Trivor GLB &amp; glTF Thumbnail under Quick Look.</p>
               </article>
               <article class="faq-item glass motion-child">
                 <h3 class="faq-q" data-i18n="faqQ5">Where can I find previous releases?</h3>
@@ -237,6 +237,6 @@
       </footer>
     </div>
 
-    <script type="module" src="main.js?v=0.5.0"></script>
+    <script type="module" src="main.js?v=0.6.0"></script>
   </body>
 </html>

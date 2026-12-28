@@ -42,3 +42,15 @@ test("progressive texture previews have an offline Basis transcoder", async () =
   assert.ok(script.includes("BASIS"));
   assert.ok(await WebAssembly.compile(wasm));
 });
+
+test("the app and Finder use the same bundled Draco decoder without a remote script exception", async () => {
+  const { dracoAssets } = await import("../scripts/draco-assets.mjs");
+  const assets = dracoAssets();
+  assert.equal(assets.has("draco_encoder.js"), false);
+  for (const filename of assets.values()) assert.ok(readFileSync(filename).length > 0);
+  assert.ok(await WebAssembly.compile(readFileSync(assets.get("draco_decoder.wasm"))));
+  const source = readFileSync(new URL("../src/model-viewer-decoders.ts", import.meta.url), "utf8");
+  assert.match(source, /dracoDecoderLocation = "\/decoders\/draco\/"/);
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url)));
+  assert.doesNotMatch(conf.app.security.csp, /gstatic\.com/);
+});

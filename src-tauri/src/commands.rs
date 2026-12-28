@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -7,7 +6,10 @@ use std::time::Duration;
 use tauri::{async_runtime, AppHandle, Emitter, Manager, State, WebviewWindow};
 use trivor_core::{LocalePreference, ModelListEntry, SceneSummary, ThemePreference};
 use trivor_i18n::{I18n, MessageKey, UiBundle};
-use trivor_loaders::{list_models_in_folder, load_scene_summary, resolve_viewer_model, file_size, clear_viewer_cache, viewer_cache_byte_size, LoadError};
+use trivor_loaders::{
+    clear_viewer_cache, file_size, list_models_in_folder, load_scene_summary, resolve_viewer_model,
+    viewer_cache_byte_size, LoadError,
+};
 
 use crate::chrome;
 use crate::menu;
@@ -27,7 +29,7 @@ fn ensure_model_access(
     ensure_model_access_inner(app, source, request_id, i18n, None)
 }
 
-fn ensure_model_access_inner(
+pub(crate) fn ensure_model_access_inner(
     app: &AppHandle,
     source: &Path,
     request_id: Option<&str>,
@@ -44,10 +46,7 @@ fn ensure_model_access_inner(
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
         // Existing/direct IPC callers can omit the ID. The frontend supplies
         // one shared ID for the metadata and viewer requests of each load.
-        let fallback = format!(
-            "native-{}",
-            NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
-        );
+        let fallback = format!("native-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed));
         let request_id = request_id.unwrap_or(&fallback);
         let directory = source.parent().unwrap_or(source).to_path_buf();
         let title = i18n.t(MessageKey::ModelAssetsFolderTitle).to_owned();
@@ -73,8 +72,7 @@ fn ensure_model_access_inner(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, request_id);
-        probe()
-            .map_err(|error| format_load_error(error, i18n))
+        probe().map_err(|error| format_load_error(error, i18n))
     }
 }
 
@@ -90,12 +88,7 @@ fn system_prefers_dark() -> bool {
 
 fn build_bundle(state: &AppState) -> UiBundle {
     let i18n = trivor_i18n::I18n::new(state.locale);
-    UiBundle::from_prefs(
-        &i18n,
-        state.locale,
-        state.theme,
-        system_prefers_dark(),
-    )
+    UiBundle::from_prefs(&i18n, state.locale, state.theme, system_prefers_dark())
 }
 
 #[tauri::command]
@@ -159,24 +152,40 @@ fn canonicalize_path(path: &Path) -> String {
 }
 
 #[tauri::command]
-pub fn normalize_model_path(path: String) -> Result<String, String> {
-    Ok(canonicalize_path(Path::new(&path)))
+pub async fn normalize_model_path(path: String) -> Result<String, String> {
+    async_runtime::spawn_blocking(move || canonicalize_path(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn open_model_dialog(state: State<'_, Mutex<AppState>>) -> Option<String> {
-    let state = state.lock().expect("app state");
-    let i18n = I18n::new(state.locale);
-    let filter = i18n.t(MessageKey::FileDialogFilter);
-    rfd::FileDialog::new()
-        .add_filter(filter, &["gltf", "glb", "obj", "stl"])
-        .pick_file()
-        .map(|p| canonicalize_path(&p))
+pub async fn open_model_dialog(
+    app: AppHandle,
+    state: State<'_, Mutex<AppState>>,
+) -> Result<Option<String>, String> {
+    let locale = state.lock().expect("app state").locale;
+    let message = I18n::new(locale).t(MessageKey::FileDialogFilter);
+    let (tx, mut rx) = async_runtime::channel::<Result<Option<PathBuf>, String>>(1);
+    app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let selection = crate::open_panel::choose(message);
+        #[cfg(not(target_os = "macos"))]
+        let selection = Ok(rfd::FileDialog::new()
+            .add_filter(message, trivor_loaders::MODEL_EXTENSIONS)
+            .pick_file());
+        let _ = tx.try_send(selection);
+    })
+    .map_err(|e| e.to_string())?;
+
+    let path = rx.recv().await.ok_or("Open panel closed unexpectedly")??;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
 pub fn open_folder_dialog() -> Option<String> {
-    rfd::FileDialog::new().pick_folder().map(|p| p.to_string_lossy().into_owned())
+    rfd::FileDialog::new()
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// macOS requires native save panels on the main thread.
@@ -204,32 +213,70 @@ fn save_file_on_main_thread(
 }
 
 #[tauri::command]
-pub fn save_cutout_dialog(
+pub async fn save_cutout_dialog(
     app: AppHandle,
     state: State<'_, Mutex<AppState>>,
-    default_filename: String,
-    png_bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
-    let filter = {
-        let state = state.lock().expect("app state");
-        I18n::new(state.locale).t(MessageKey::PngDialogFilter).to_string()
-    };
-
-    let path = match save_file_on_main_thread(&app, filter, &["png"], &default_filename)? {
-        Some(path) => path,
-        None => return Ok(None),
-    };
-
-    std::fs::write(&path, png_bytes).map_err(|e| e.to_string())?;
-    Ok(Some(path.to_string_lossy().into_owned()))
+    let locale = state.lock().expect("app state").locale;
+    let source = request
+        .headers()
+        .get("x-trivor-source")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| urlencoding::decode(value).ok())
+        .map(|value| PathBuf::from(value.as_ref()))
+        .filter(|path| path.is_absolute())
+        .ok_or("Missing cutout source")?;
+    let bytes = crate::binary_ipc::bytes(request.body(), 80 * 1024 * 1024)?;
+    async_runtime::spawn_blocking(move || {
+        crate::binary_ipc::validate_png(&bytes)?;
+        let i18n = I18n::new(locale);
+        let filter = i18n.t(MessageKey::PngDialogFilter).to_string();
+        let stem = source
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or("model");
+        let name = format!("{stem}-cutout.png");
+        let Some(path) = save_file_on_main_thread(&app, filter, &["png"], &name)? else {
+            return Ok(None);
+        };
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            return Err("Expected a PNG filename".into());
+        }
+        trivor_loaders::save_cutout_png(&source, &path, &bytes)
+            .map_err(|e| format_load_error(e, &i18n))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelExportFormat {
     #[default]
     Glb,
     Gltf,
+    Stl,
+    Obj,
+}
+
+fn model_export_scale(
+    format: ModelExportFormat,
+    requested: Option<f64>,
+) -> Result<f64, &'static str> {
+    if format != ModelExportFormat::Stl {
+        return Ok(1.0);
+    }
+    let scale = requested.unwrap_or(1.0);
+    if scale == 1.0 || scale == 1000.0 {
+        Ok(scale)
+    } else {
+        Err("STL_EXPORT_INVALID")
+    }
 }
 
 #[tauri::command]
@@ -240,6 +287,7 @@ pub async fn export_model_dialog(
     source_path: String,
     access_request_id: Option<String>,
     format: Option<ModelExportFormat>,
+    stl_scale: Option<f64>,
 ) -> Result<Option<String>, String> {
     let locale = {
         let state = state.lock().expect("app state");
@@ -248,14 +296,17 @@ pub async fn export_model_dialog(
 
     async_runtime::spawn_blocking(move || {
         // Omitted by older callers, which continue to export GLB.
-        let _operation = crate::preparation_jobs::acquire_operation(None)?;
         let format = format.unwrap_or_default();
         let source = PathBuf::from(&source_path);
         let i18n = I18n::new(locale);
+        let scale = model_export_scale(format, stl_scale).map_err(str::to_owned)?;
+        let _operation = crate::preparation_jobs::acquire_operation(None)?;
         ensure_model_access(&app, &source, access_request_id.as_deref(), &i18n)?;
         let (filter_key, extension) = match format {
             ModelExportFormat::Glb => (MessageKey::GlbDialogFilter, "glb"),
             ModelExportFormat::Gltf => (MessageKey::GltfDialogFilter, "gltf"),
+            ModelExportFormat::Obj => (MessageKey::ObjDialogFilter, "obj"),
+            ModelExportFormat::Stl => (MessageKey::StlDialogFilter, "stl"),
         };
         let filter = i18n.t(filter_key).to_owned();
 
@@ -267,6 +318,8 @@ pub async fn export_model_dialog(
         match format {
             ModelExportFormat::Glb => trivor_loaders::export_model_glb(&source, &path),
             ModelExportFormat::Gltf => trivor_loaders::export_model_gltf(&source, &path),
+            ModelExportFormat::Obj => trivor_loaders::export_model_obj(&source, &path),
+            ModelExportFormat::Stl => trivor_loaders::export_model_stl(&source, &path, scale),
         }
         .map_err(|e| format_load_error(e, &i18n))?;
         Ok(Some(path.to_string_lossy().into_owned()))
@@ -276,13 +329,17 @@ pub async fn export_model_dialog(
 }
 
 #[tauri::command]
-pub fn scan_models_folder(
+pub async fn scan_models_folder(
     dir: String,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<Vec<ModelListEntry>, String> {
-    let state = state.lock().expect("app state");
-    let i18n = I18n::new(state.locale);
-    list_models_in_folder(Path::new(&dir)).map_err(|e| format_load_error(e, &i18n))
+    let locale = state.lock().expect("app state").locale;
+    async_runtime::spawn_blocking(move || {
+        let i18n = I18n::new(locale);
+        list_models_in_folder(Path::new(&dir)).map_err(|e| format_load_error(e, &i18n))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Returns a path model-viewer can load (packs separate `.gltf` into a cached `.glb`).
@@ -295,19 +352,33 @@ pub async fn resolve_viewer_model_path(
 ) -> Result<String, String> {
     let locale = state.lock().expect("app state").locale;
     let window = window.clone();
-    let cancelled = access_request_id.as_deref().map(crate::preparation_jobs::register);
+    let cancelled = access_request_id
+        .as_deref()
+        .map(crate::preparation_jobs::register);
     async_runtime::spawn_blocking(move || {
         let _operation = crate::preparation_jobs::acquire_operation(cancelled.as_deref())?;
         let i18n = I18n::new(locale);
         ensure_model_access_inner(
-            window.app_handle(), Path::new(&path), access_request_id.as_deref(), &i18n, cancelled.as_deref(),
+            window.app_handle(),
+            Path::new(&path),
+            access_request_id.as_deref(),
+            &i18n,
+            cancelled.as_deref(),
         )?;
+        let scope = window.asset_protocol_scope();
         let progress = move |pct: u8| {
-            let _ = window.emit("pack-progress", LoadProgress { percent: pct, request_id: access_request_id.clone() });
+            let _ = window.emit(
+                "pack-progress",
+                LoadProgress {
+                    percent: pct,
+                    request_id: access_request_id.clone(),
+                },
+            );
         };
-        resolve_viewer_model(Path::new(&path), Some(&progress))
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| format_load_error(e, &i18n))
+        let asset = resolve_viewer_model(Path::new(&path), Some(&progress))
+            .map_err(|e| format_load_error(e, &i18n))?;
+        scope.allow_file(&asset).map_err(|e| e.to_string())?;
+        Ok(asset.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -332,19 +403,37 @@ pub async fn prepare_viewer_model(
         }
         let i18n = I18n::new(locale);
         ensure_model_access_inner(
-            window.app_handle(), Path::new(&path), Some(&access_request_id), &i18n, Some(&cancelled),
+            window.app_handle(),
+            Path::new(&path),
+            Some(&access_request_id),
+            &i18n,
+            Some(&cancelled),
         )?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("MODEL_PREPARATION_CANCELLED".into());
         }
+        let scope = window.asset_protocol_scope();
         let progress = move |percent: u8| {
-            let _ = window.emit("pack-progress", LoadProgress {
-                percent,
-                request_id: Some(access_request_id.clone()),
-            });
+            let _ = window.emit(
+                "pack-progress",
+                LoadProgress {
+                    percent,
+                    request_id: Some(access_request_id.clone()),
+                },
+            );
         };
-        trivor_loaders::prepare_viewer_model(Path::new(&path), level, &cancelled, Some(&progress))
-            .map_err(|e| format_load_error(e, &i18n))
+        let prepared = trivor_loaders::prepare_viewer_model(
+            Path::new(&path),
+            level,
+            &cancelled,
+            Some(&progress),
+        )
+        .map_err(|e| format_load_error(e, &i18n))?;
+        // Each stage returns a self-contained asset, including packed sidecars.
+        scope
+            .allow_file(&prepared.path)
+            .map_err(|e| e.to_string())?;
+        Ok(prepared)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -362,38 +451,66 @@ pub async fn load_model(
     window: WebviewWindow,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<SceneSummary, String> {
-    let _ = window.emit("load-progress", LoadProgress { percent: 0, request_id: access_request_id.clone() });
+    let _ = window.emit(
+        "load-progress",
+        LoadProgress {
+            percent: 0,
+            request_id: access_request_id.clone(),
+        },
+    );
 
     let locale = state.lock().expect("app state").locale;
     let window = window.clone();
-    let cancelled = access_request_id.as_deref().map(crate::preparation_jobs::register);
+    let cancelled = access_request_id
+        .as_deref()
+        .map(crate::preparation_jobs::register);
     async_runtime::spawn_blocking(move || {
         let _operation = crate::preparation_jobs::acquire_operation(cancelled.as_deref())?;
         let i18n = I18n::new(locale);
         ensure_model_access_inner(
-            window.app_handle(), Path::new(&path), access_request_id.as_deref(), &i18n, cancelled.as_deref(),
+            window.app_handle(),
+            Path::new(&path),
+            access_request_id.as_deref(),
+            &i18n,
+            cancelled.as_deref(),
         )?;
         let progress = move |pct: u8| {
-            let _ = window.emit("load-progress", LoadProgress { percent: pct, request_id: access_request_id.clone() });
+            let _ = window.emit(
+                "load-progress",
+                LoadProgress {
+                    percent: pct,
+                    request_id: access_request_id.clone(),
+                },
+            );
         };
         match cancelled.as_deref() {
-            Some(flag) => trivor_loaders::load_scene_summary_cancellable(Path::new(&path), flag, Some(&progress)),
+            Some(flag) => trivor_loaders::load_scene_summary_cancellable(
+                Path::new(&path),
+                flag,
+                Some(&progress),
+            ),
             None => load_scene_summary(Path::new(&path), Some(&progress)),
         }
-            .map_err(|e| format_load_error(e, &i18n))
+        .map_err(|e| format_load_error(e, &i18n))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn model_file_size(path: String) -> Result<u64, String> {
-    file_size(Path::new(&path)).map_err(|e| e.to_string())
+pub async fn model_file_size(path: String) -> Result<u64, String> {
+    async_runtime::spawn_blocking(move || file_size(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn viewer_cache_size() -> Result<u64, String> {
-    viewer_cache_byte_size().map_err(|e| e.to_string())
+pub async fn viewer_cache_size() -> Result<u64, String> {
+    async_runtime::spawn_blocking(viewer_cache_byte_size)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -402,19 +519,24 @@ pub struct ClearCacheResult {
 }
 
 #[tauri::command]
-pub fn clear_viewer_cache_cmd(state: State<'_, Mutex<AppState>>) -> Result<ClearCacheResult, String> {
-    let _operation = crate::preparation_jobs::try_operation().ok_or_else(|| {
-        let locale = state.lock().expect("app state").locale;
-        I18n::new(locale).t(MessageKey::ClearCacheFailed).to_owned()
-    })?;
-    clear_viewer_cache()
-        .map(|bytes| ClearCacheResult {
-            bytes_cleared: bytes,
-        })
-        .map_err(|e| e.to_string())
+pub async fn clear_viewer_cache_cmd(
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ClearCacheResult, String> {
+    let locale = state.lock().expect("app state").locale;
+    async_runtime::spawn_blocking(move || {
+        let _operation = crate::preparation_jobs::try_operation()
+            .ok_or_else(|| I18n::new(locale).t(MessageKey::ClearCacheFailed).to_owned())?;
+        clear_viewer_cache()
+            .map(|bytes| ClearCacheResult {
+                bytes_cleared: bytes,
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn format_load_error(err: LoadError, i18n: &I18n) -> String {
+pub(crate) fn format_load_error(err: LoadError, i18n: &I18n) -> String {
     match err {
         LoadError::UnsupportedFormat(ext) => i18n
             .t(MessageKey::ErrorUnsupportedExt)
@@ -435,8 +557,14 @@ fn format_load_error(err: LoadError, i18n: &I18n) -> String {
 }
 
 #[tauri::command]
-pub fn reveal_in_finder(path: String) -> Result<(), String> {
-    let path = Path::new(&path);
+pub async fn reveal_in_finder(path: String) -> Result<(), String> {
+    async_runtime::spawn_blocking(move || reveal_in_finder_blocking(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn reveal_in_finder_blocking(path: &str) -> Result<(), String> {
+    let path = Path::new(path);
     if !path.exists() {
         return Err(format!("Path not found: {}", path.display()));
     }
@@ -562,13 +690,20 @@ pub fn get_app_info() -> AppInfo {
 }
 
 #[tauri::command]
-pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    async_runtime::spawn_blocking(check_for_updates_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn check_for_updates_blocking() -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let repository = package_repository();
     let repo_path = github_repo_path(&repository);
 
     let url = format!("https://api.github.com/repos/{repo_path}/releases/latest");
     let response = match ureq::get(&url)
+        .timeout(Duration::from_secs(15))
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", "Trivor")
         .call()
@@ -596,16 +731,30 @@ pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let download_url = release
         .assets
         .iter()
-        .find(|a| a.name.ends_with(".dmg"))
+        .find(|a| {
+            crate::update_image::release_filename(&a.browser_download_url, &repository)
+                == Some(a.name.as_str())
+        })
         .map(|a| a.browser_download_url.clone());
-    let latest_published_at = release.published_at.map(|value| value[..10.min(value.len())].to_string());
+    let latest_published_at = release
+        .published_at
+        .map(|value| value.chars().take(10).collect());
 
     Ok(UpdateCheckResult {
         current_version: current,
         latest_version: Some(latest),
         latest_published_at,
         update_available,
-        release_page: Some(release.html_url),
+        release_page: Some(
+            if release
+                .html_url
+                .starts_with(&format!("{repository}/releases/"))
+            {
+                release.html_url
+            } else {
+                format!("{repository}/releases")
+            },
+        ),
         download_url,
     })
 }
@@ -628,16 +777,6 @@ pub struct DownloadProgress {
     pub total: u64,
 }
 
-fn dmg_filename_from_url(url: &str) -> String {
-    url.rsplit('/')
-        .next()
-        .filter(|name| name.ends_with(".dmg"))
-        .map(str::to_string)
-        .unwrap_or_else(|| "Trivor-update.dmg".to_string())
-}
-
-/// ureq's default request timeout is 30s — too short for a ~20 MB DMG on slow links.
-const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 /// Fallback total when `Content-Length` is missing (progress capped at 95% until done).
 const UPDATE_DOWNLOAD_ESTIMATED_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -677,9 +816,13 @@ fn emit_download_progress(
 }
 
 fn download_update_blocking(url: &str, window: &WebviewWindow) -> Result<String, String> {
+    let file_name = crate::update_image::release_filename(url, &package_repository())
+        .ok_or("Invalid release asset")?;
     let agent = ureq::AgentBuilder::new()
-        .redirects(10)
-        .timeout(UPDATE_DOWNLOAD_TIMEOUT)
+        .https_only(true)
+        .redirects(4)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
         .build();
 
     let _ = window.emit(
@@ -704,7 +847,6 @@ fn download_update_blocking(url: &str, window: &WebviewWindow) -> Result<String,
 
     let total = parse_content_length(&response);
 
-    let file_name = dmg_filename_from_url(url);
     let dir = window
         .app_handle()
         .path()
@@ -714,52 +856,27 @@ fn download_update_blocking(url: &str, window: &WebviewWindow) -> Result<String,
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(file_name);
 
-    let mut reader = response.into_reader();
-    let mut file = File::create(&dest).map_err(|e| e.to_string())?;
-    let mut buffer = [0u8; 8192];
-    let mut downloaded = 0u64;
     let mut last_pct = 255u8;
     let mut last_emitted_downloaded = 0u64;
-    emit_download_progress(
-        window,
-        0,
-        0,
-        total,
-        &mut last_pct,
-        &mut last_emitted_downloaded,
-    );
-
-    loop {
-        let read = reader.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
-        downloaded += read as u64;
-        let pct = if total > 0 {
-            ((downloaded.saturating_mul(100)) / total).min(100) as u8
-        } else {
-            ((downloaded.saturating_mul(100)) / UPDATE_DOWNLOAD_ESTIMATED_BYTES)
-                .min(95) as u8
-        };
+    let mut emit = |percent, downloaded| {
         emit_download_progress(
             window,
-            pct,
+            percent,
             downloaded,
             total,
             &mut last_pct,
             &mut last_emitted_downloaded,
         );
-    }
-
-    emit_download_progress(
-        window,
-        100,
-        downloaded,
-        total,
-        &mut last_pct,
-        &mut last_emitted_downloaded,
-    );
+    };
+    emit(0, 0);
+    let downloaded = crate::update_image::download(response.into_reader(), &dest, total, |size| {
+        let percent = match (size * 100).checked_div(total) {
+            Some(percent) => percent.min(99),
+            None => (size * 100 / UPDATE_DOWNLOAD_ESTIMATED_BYTES).min(95),
+        };
+        emit(percent as u8, size);
+    })?;
+    emit(100, downloaded);
     Ok(dest.to_string_lossy().into_owned())
 }
 
@@ -780,7 +897,7 @@ pub fn install_downloaded_update(path: String, app: tauri::AppHandle) -> Result<
 
     #[cfg(target_os = "macos")]
     {
-        return crate::macos_update::open_downloaded_dmg(path, &app);
+        crate::macos_update::open_downloaded_dmg(path, &app)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -795,33 +912,98 @@ pub fn install_downloaded_update(path: String, app: tauri::AppHandle) -> Result<
 }
 
 fn is_version_newer(latest: &str, current: &str) -> bool {
-    let latest_parts = parse_version(latest);
-    let current_parts = parse_version(current);
-    let len = latest_parts.len().max(current_parts.len());
-    for i in 0..len {
-        let l = *latest_parts.get(i).unwrap_or(&0);
-        let c = *current_parts.get(i).unwrap_or(&0);
-        if l > c {
-            return true;
+    let parse =
+        |version: &str| semver::Version::parse(version.strip_prefix('v').unwrap_or(version));
+    match (parse(latest), parse(current)) {
+        (Ok(latest), Ok(current)) => {
+            latest.pre.is_empty() && latest.cmp_precedence(&current).is_gt()
         }
-        if l < c {
-            return false;
-        }
+        _ => false,
     }
-    false
-}
-
-fn parse_version(version: &str) -> Vec<u32> {
-    version
-        .trim_start_matches('v')
-        .split('.')
-        .filter_map(|part| part.parse().ok())
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_version_newer, up_to_date_result};
+    use super::{
+        format_load_error, is_version_newer, model_export_scale, up_to_date_result,
+        ModelExportFormat,
+    };
+
+    #[test]
+    fn model_export_formats_keep_legacy_default_and_accept_meshes() {
+        assert_eq!(
+            serde_json::from_str::<Option<ModelExportFormat>>("null")
+                .unwrap()
+                .unwrap_or_default(),
+            ModelExportFormat::Glb
+        );
+        for (json, expected) in [
+            ("\"glb\"", ModelExportFormat::Glb),
+            ("\"gltf\"", ModelExportFormat::Gltf),
+            ("\"obj\"", ModelExportFormat::Obj),
+            ("\"stl\"", ModelExportFormat::Stl),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<ModelExportFormat>(json).unwrap(),
+                expected
+            );
+        }
+        assert!(serde_json::from_str::<ModelExportFormat>("\"xyz\"").is_err());
+    }
+
+    #[test]
+    fn stl_scale_accepts_only_explicit_unit_choices_before_dialogs() {
+        assert_eq!(model_export_scale(ModelExportFormat::Stl, None), Ok(1.0));
+        assert_eq!(
+            model_export_scale(ModelExportFormat::Stl, Some(1.0)),
+            Ok(1.0)
+        );
+        assert_eq!(
+            model_export_scale(ModelExportFormat::Stl, Some(1000.0)),
+            Ok(1000.0)
+        );
+        for invalid in [
+            0.0,
+            -1.0,
+            0.001,
+            2.0,
+            1000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                model_export_scale(ModelExportFormat::Stl, Some(invalid)),
+                Err("STL_EXPORT_INVALID")
+            );
+        }
+        // This STL-only option cannot change the geometry of existing export formats.
+        for format in [
+            ModelExportFormat::Glb,
+            ModelExportFormat::Gltf,
+            ModelExportFormat::Obj,
+        ] {
+            assert_eq!(model_export_scale(format, Some(1000.0)), Ok(1.0));
+        }
+    }
+
+    #[test]
+    fn stl_error_codes_reach_frontend_for_locale_aware_messages() {
+        let i18n = trivor_i18n::I18n::with_locale(trivor_core::Locale::ZhHans);
+        for code in [
+            "STL_EXPORT_UNSUPPORTED",
+            "STL_EXPORT_INVALID",
+            "STL_EXPORT_LIMIT",
+            "STL_EXPORT_EMPTY",
+        ] {
+            let message = format!("{code}:detail");
+            let error = trivor_loaders::LoadError::Parse {
+                path: std::path::PathBuf::from("model.glb"),
+                message: message.clone(),
+            };
+            assert_eq!(format_load_error(error, &i18n), message);
+        }
+    }
 
     #[test]
     fn up_to_date_result_has_no_update() {
@@ -836,5 +1018,9 @@ mod tests {
         assert!(is_version_newer("1.0.0", "0.9.9"));
         assert!(!is_version_newer("0.0.2", "0.0.2"));
         assert!(!is_version_newer("0.0.1", "0.0.2"));
+        assert!(!is_version_newer("1.bad.2", "0.0.2"));
+        assert!(!is_version_newer("2.0.0-beta.1", "1.0.0"));
+        assert!(!is_version_newer("1.0.0+build.2", "1.0.0"));
+        assert!(is_version_newer("v1.0.1", "1.0.0"));
     }
 }

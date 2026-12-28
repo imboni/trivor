@@ -1,5 +1,80 @@
 # Development checks
 
+## 0.6.0 release checks (2026-12-28)
+
+On macOS 27.3.1 with Apple Silicon, 157 Node tests, 134 Rust tests,
+11 browser runner tests, 218 native Quick Look checks, the thumbnail queue
+suite and 17 windowless thumbnail checks passed. Chromium passed all four
+main-app suites, the titlebar layout checks and the wheel regression suite.
+The arm64 release app passed bundle and signature verification before and
+after installation and launched from Applications. Intel and earlier macOS
+versions were not runtime-tested.
+
+## Pre-release development checks
+
+Apple Silicon regression results include 155 Node tests, 134 Rust tests,
+73 main-app Chromium checks, 11 browser runner tests and separate wheel,
+large-model, Quick Look and thumbnail checks. The wheel tests reached 95%
+of the target in 56–128 ms after the last input across five cases.
+
+An isolated Tauri test window used the built frontend with the real IPC,
+asset protocol, WebKit renderer and local converter. It injected Finder
+events at the native queue and used a separate cache. Paths with Chinese
+characters, spaces, brackets, percent signs and hashes loaded. A glTF with
+separate resources loaded as a single GLB. Fetching the original texture or
+an unprepared neighboring GLB through the asset protocol returned HTTP 403.
+
+The source with 14 WebP images and 156,434 triangles opened at original
+quality. A variant with 14 instances reported 2,190,076 triangles and
+produced 512 px and 1024 px previews. Estimated texture costs fell from
+200 MiB to 18 MiB and 72 MiB respectively. The generated 2 GiB terrain
+fixture reached structure, geometry and detailed previews at 0.23, 9.78
+and 18.74 seconds from the open event in the final run, with no existing
+viewer cache for that source. Reopening took 0.28 seconds. The OS file
+cache was warm. Timings measure application readiness on one machine.
+The isolated window does not exercise Finder registration or sandbox file
+selection in an installed release.
+
+## Development build after 0.5.0 (2026-12-13)
+
+Tested locally on Apple Silicon. The app version remains 0.5.0. The arm64
+app, two extensions, gltfpack helper, seven document types and folder
+association passed bundle verification with local ad hoc signatures.
+
+| Coverage | Result |
+|---|---|
+| Node and Rust | 145 Node tests and 123 Rust workspace tests passed. Rust formatting and Clippy with warnings denied passed. |
+| Chromium/WebGL | 66 checks passed across viewer, animation, mesh export and static import. The runner’s 11 unit tests passed. The tests inject Tauri events and mock native dialogs and clipboard writes. |
+| WKWebView | ImageIO decoded exported 1024, 2048 and 4096 px PNGs with 16 px padding on all sides and no red/blue inversion. All four orthographic views retained the live camera. |
+| Progressive loading | A 2,153,277,068-byte GLB with 22,429,696 triangles produced a structure overview in 6.2 ms, a 284,960-triangle preview in 9.66 s and a 1,899,968-triangle detail preview in another 9.24 s. Peak converter RSS was about 5.42 GiB. |
+| Quick Look | The preview page rendered 39 distinct local GLBs using standard or large profiles. With the higher-density option enabled, thumbnails rendered for 29 including 13 simplified views. Ten exceeded the remaining limits. The original files retained their hashes. |
+
+The large-file timings measure backend preparation on one synthetic workload.
+A separate browser run loaded those actual outputs with simulated IPC and
+verified camera continuity, cancellation, retries and recovery. Tests did not
+require loading the full original into GPU memory. Finder registration, manual
+file drops, physical clipboard pastes, live update installation, notarization
+and Intel runtime behavior remain outside this run.
+
+Run the macOS cutout regression after installing the Python Playwright package
+and macOS developer tools. It uses a temporary copy of the built frontend and
+a nonpersistent WKWebView. No screen capture permission is needed.
+
+```sh
+npm run build
+python3 tests/macos-cutout.py
+```
+
+Run the four browser suites against a separate Vite process. Set
+`TRIVOR_TEST_URL` if it is listening on a port other than 1420.
+
+```sh
+npm run test:browser:unit
+npm run test:browser -- --output /private/tmp/trivor-browser
+```
+
+## Running the checks
+
 Run the frontend regressions with the installed Node dependencies:
 
 ```sh
@@ -79,8 +154,8 @@ python3 tests/browser-quicklook.py --stream-models --model /path/model.glb --bud
 
 The server binds only to `127.0.0.1:1434`, reads the original model in chunks and
 serves the built preview page. Stop it after the test. Browser teardown has a
-separate ten-second watchdog that can terminate only this test's driver; its
-outcome is recorded separately from model assertions in `result.json`.
+separate 30-second watchdog that can terminate only this test's driver. A forced
+shutdown fails the run. The cleanup result is recorded in `result.json`.
 
 The thumbnail browser regression disables animation frames and visibility/resize
 observers, then verifies transparent pixels, texture colors, request replacement,
@@ -515,3 +590,129 @@ It reports GLB null/external references, geometry/material counts and compressio
 fields, plus PNG dimensions, alpha range and visible bounds. It lists missing
 suggested exports explicitly; a partial set of files is not evidence that the
 remaining native checks passed.
+
+## Animation controls — development validation (2026-10-31)
+
+The development branch after 0.5.0 adds animation transport controls. Run:
+
+```sh
+npm test
+npm run dev -- --host 127.0.0.1
+# In another terminal:
+python3 tests/browser-animation.py
+python3 tests/browser-regressions.py
+```
+
+All 115 Node checks passed, including animation state, refinement cancellation,
+export failure restoration, and deferred crop-guide measurements. TypeScript
+checking and the Rust i18n crate build passed.
+
+The animation browser suite passed 20 checks using locally generated multi-clip
+GLB fixtures, real model-viewer/WebGL, and a mocked Tauri IPC boundary. It checks
+actual node poses and PNG pixels, exact final-frame seeking, speed-independent
+scrubbing, playback freezing/restoration during successful and failed capture,
+normalized progress during refinement, model replacement, keyboard controls,
+crop-guide updates, English/Chinese labels, and clickable controls at 1024×680
+and 1280×840 in both themes. No external assets were requested. This is browser
+validation; the mocked boundary does not test native file dialogs.
+
+The existing browser regression suite also passed model loading, appearance,
+GLB/glTF export routing, 2048/1× and 4096/2× cutouts, cancellation and error checks.
+Animated parts outside the current camera frame are intentionally outside a
+cutout: export continues to capture the current visible view.
+
+## STL export — development validation (2026-10-31)
+
+Run the export and integration checks with:
+
+```sh
+npm test
+cargo test --workspace --offline
+npm run dev -- --host 127.0.0.1
+# In another terminal:
+python3 tests/browser-stl-export.py
+```
+
+All 116 Node checks and 91 workspace Rust checks passed. The 15 STL Rust test
+groups cover GLB/external glTF, real bundled gltfpack OBJ conversion,
+ASCII/binary STL, re-reading the output,
+unit scaling, default scenes/poses, repeated instances, parent and mirrored
+transforms, triangle strips/fans, sparse/interleaved accessors, rejected geometry,
+limits, malformed inputs and source/dependency protection. Preparation failures
+are checked against an existing destination to ensure its contents remain intact.
+
+The STL browser suite passed 18 groups using real model-viewer/WebGL with a
+mocked Tauri IPC boundary. It verifies original-source export routing, both scale
+options, cancellation, duplicate requests, stale confirmations after replacing a
+model, localized errors, modal focus, 1024-pixel layout, light/dark button
+contrast, and unchanged GLB/glTF direct-save behavior. No external requests or
+browser exceptions occurred. Neither suite exercises the native save dialog UI;
+conversion correctness is tested separately in Rust.
+
+After the STL integration, the 20 animation browser checks and 7 existing
+browser regression groups were rerun successfully, including animated-frame PNG
+capture and the original GLB/glTF export routes.
+
+The local Apple Silicon app was built with
+`CI=true CARGO_NET_OFFLINE=true npm run tauri build -- --bundles app`.
+`node scripts/verify-macos-bundle.mjs target/release/bundle/macos/Trivor.app arm64`
+passed, including the app, conversion helper, Quick Look extensions, offline
+resources and sandbox signatures. This is a development build with the existing
+0.5.0 version, not a new release or a notarized distribution.
+
+See [STL export](../docs/stl-export.md) for supported geometry, units and limits.
+
+## Follow-up reliability checks (2026-10-31)
+
+The October checks passed 122 Node tests, 100 workspace Rust tests
+and 11 browser-runner/cleanup unit tests. The added cases cover camera movement
+and pending clip selection during refinement, failed animation replacement,
+crop-guide listener transfer, bounded OBJ/MTL discovery, duplicate material
+references, and changes to source dependencies during export.
+
+A separate concurrent-save reproducer originally overwrote a newly referenced
+buffer. After the fix, five runs all rejected the export and preserved the
+36-byte buffer. Deterministic glTF and MTL regressions also exercise an old
+dependency list paired with newer file metadata. Final export validation now
+rediscovers dependencies between file-state checks; parsing remains bounded.
+
+A local, uncommitted GLB fixture with nine primitives and 156,434 triangles was
+exported through the Rust API at both scales. An independent Python reader
+compared every output vertex against the source and recomputed every facet
+normal. Both files contained 156,329 valid triangles, skipped the same 105
+degenerate triangles, and preserved the source SHA-256. This checks real
+conversion and file output, separately from the mocked browser IPC.
+
+Run browser checks serially against an already-running Vite server:
+
+```sh
+npm run test:browser:unit
+npm run dev -- --host 127.0.0.1
+# In another terminal:
+npm run test:browser -- --output /private/tmp/trivor-browser
+```
+
+The runner prevents overlapping runs for the same checkout. Each suite has a
+300-second deadline, including shutdown; context/browser/driver cleanup has a
+30-second deadline. Timeouts and cleanup errors fail the run. Per-suite logs and
+actual exit codes remain in `result.json`; only processes created by that run
+are eligible for cleanup. SIGTERM cancellation also cleans the owned test
+process and records a nonzero interrupted result. Animation guide assertions
+wait for measurement and CSS transitions to finish before capturing reference
+bounds, retaining the original position tolerance.
+
+The final serial run passed all 45 browser groups (7 existing flows, 20 animation
+checks and 18 STL checks). All three suites exited 0, with normal cleanup taking
+approximately 0.2–0.34 seconds and no forced driver termination. Running the
+macOS build alongside this final run did not trigger a Vite page reload.
+The final Apple Silicon app build and bundle/signature/resource verification
+also passed after these fixes.
+
+The Vite checks verify source HTML still triggers updates while generated Cargo
+and Tauri HTML does not, and that dependency scanning uses the app entry. The
+default test uses polling to work in environments that do not deliver native
+filesystem events. Both polling and native FSEvents checks passed on this Mac:
+
+```sh
+TRIVOR_TEST_NATIVE_WATCH=1 node --test tests/vite-watch.test.mjs
+```

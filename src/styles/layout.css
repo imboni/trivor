@@ -18,7 +18,8 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   display: block;
   position: absolute;
   top: 0;
-  left: 70px;
+  /* The native zoom button extends to x=76 on macOS 27. */
+  left: 80px;
   right: 0;
   height: var(--titlebar-inset);
   /* Keep window dragging above regular chrome, but below modal controls. */
@@ -33,112 +34,63 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   inset: 0;
   z-index: 0;
   overflow: hidden;
-  background: linear-gradient(to bottom, var(--viewport-bg-top), var(--viewport-bg));
   pointer-events: none;
-  transition: background 520ms var(--ease);
-}
-
-.shell.is-model-preview .viewport-bg {
   background:
-    radial-gradient(ellipse 72% 38% at 50% 88%, var(--studio-floor-glow), transparent 72%),
-    radial-gradient(ellipse 95% 62% at 50% 78%, var(--studio-floor-base), transparent 68%),
-    radial-gradient(ellipse 110% 85% at 50% 18%, var(--studio-ceiling), var(--studio-bg));
+    radial-gradient(ellipse 72% 42% at 50% 83%, var(--studio-floor-glow), transparent 76%),
+    radial-gradient(ellipse 80% 90% at 50% 32%, var(--studio-ceiling), var(--studio-bg));
 }
 
-.shell.is-model-preview .viewport-bg::after {
+/* Crossfade the sky once. The terrain itself stays on the parallax layer. */
+.welcome-sky {
+  position: absolute;
+  inset: 0;
   opacity: 0;
+  visibility: hidden;
+  transition: opacity 280ms var(--ease), visibility 280ms;
+  background:
+    radial-gradient(ellipse 94% 57% at 50% 49%, var(--sky-mid), transparent 93%),
+    var(--sky);
 }
 
-.viewport-bg::after {
-  content: "";
+.is-welcome .welcome-sky,
+.is-starting .welcome-sky {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Two static, compositor-translated layers keep the empty scene inexpensive. */
+.perspective-scene,
+.perspective-glow {
   position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--viewport-bg-top) 55%, transparent) 0%,
-    color-mix(in srgb, var(--viewport-bg-top) 18%, transparent) 18%,
-    transparent 42%
-  );
-}
-
-.perspective-scene {
-  position: absolute;
-  inset: 0;
-  perspective: 720px;
-  perspective-origin: 50% 32%;
-  transform-style: preserve-3d;
-  overflow: hidden;
-  transition: opacity 420ms var(--ease), visibility 420ms var(--ease);
-}
-
-.shell.is-model-preview .perspective-scene,
-.shell.is-model-preview .perspective-glow {
-  opacity: 0 !important;
-  visibility: hidden !important;
-  pointer-events: none !important;
+  inset: -18px;
 }
 
 .perspective-grid {
   position: absolute;
-  left: -50%;
-  width: 200%;
-  height: 220%;
-  top: 0;
-  transform-style: preserve-3d;
-  transform-origin: 50% 0%;
-  will-change: transform;
-  background-image:
-    linear-gradient(to right, var(--viewport-grid-major) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--viewport-grid-major) 1px, transparent 1px),
-    linear-gradient(to right, var(--viewport-grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--viewport-grid) 1px, transparent 1px);
-  background-size: 100px 100px, 100px 100px, 20px 20px, 20px 20px;
+  inset: 0;
 }
 
-.perspective-grid--near {
-  opacity: 1;
-  transform: rotateX(61deg) translate3d(0, -150px, 0);
+@media (prefers-reduced-motion: no-preference) {
+  .perspective-grid, .perspective-glow {
+    transition: transform 420ms ease-out;
+  }
 }
 
 .perspective-grid--far {
-  opacity: 0.5;
-  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
-  transform: rotateX(61deg) translate3d(0, -150px, -70px);
+  background:
+    radial-gradient(ellipse 50% 29% at -6% 63%, var(--horizon), transparent 98%),
+    radial-gradient(ellipse 54% 29% at 107% 59%, var(--horizon), transparent 96%);
+}
+
+.perspective-grid--near {
+  background: url("/terrain.svg") center bottom / 100% 100% no-repeat;
+  -webkit-mask-image: linear-gradient(to right, #000 13%, transparent 41% 59%, #000 87%);
+  mask-image: linear-gradient(to right, #000 13%, transparent 41% 59%, #000 87%);
+  opacity: var(--terrain);
 }
 
 .perspective-glow {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(
-    ellipse 38% 32% at var(--grid-glow-x, 50%) var(--grid-glow-y, 72%),
-    color-mix(in srgb, var(--accent-glow) 55%, transparent),
-    transparent 72%
-  );
-  opacity: 0.85;
-  transition: opacity 280ms ease;
-}
-
-.viewport-bg.is-grid-idle .perspective-glow {
-  opacity: 0.35;
-}
-
-.viewport-bg.is-grid-dormant .perspective-scene {
-  opacity: 0.22;
-  transition: opacity 420ms ease;
-}
-
-.viewport-bg.is-grid-dormant .perspective-glow {
-  opacity: 0 !important;
-}
-
-.shell.is-model-preview .viewport-bg.is-grid-dormant .perspective-scene {
-  opacity: 0 !important;
-}
-
-.viewport-bg:not(.is-grid-dormant) .perspective-scene {
-  transition: opacity 420ms ease;
+  background: radial-gradient(ellipse 32% 41% at 50% 36%, var(--sky-light), transparent 90%);
 }
 
 /* —— Main viewport —— */
@@ -219,7 +171,7 @@ html.is-macos-overlay-titlebar .titlebar-drag {
     translate var(--motion-slow) var(--ease);
 }
 
-.shell.is-cutout-mode:not(.is-cinema) .cutout-run-bar {
+.shell.is-cutout-mode .cutout-run-bar {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -273,12 +225,12 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   background-repeat: no-repeat;
   background-position: 130% 0;
   opacity: var(--cutout-run-sheen-opacity);
-  animation: cutout-run-sheen 2.4s ease-in-out infinite;
   pointer-events: none;
   z-index: 0;
 }
 
 .cutout-run-btn.glass-capsule:hover::after {
+  animation: cutout-run-sheen 1.2s ease-out;
   opacity: var(--cutout-run-sheen-opacity-hover);
 }
 
@@ -324,7 +276,7 @@ html.is-macos-overlay-titlebar .titlebar-drag {
 }
 
 .shell.is-cinema.is-cutout-mode .cutout-run-bar {
-  bottom: calc(var(--shell-pad) + var(--cinema-controls-h) + var(--chrome-gap) + 52px);
+  bottom: calc(var(--shell-pad) + 16px);
 }
 
 .viewport-host model-viewer {
@@ -346,6 +298,17 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   cursor: grabbing;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  /* Refinement can replace the model-viewer node without a second reveal. */
+  .viewport:has(.overlay.is-loading:not(.is-switching)) .viewport-host {
+    opacity: .72;
+  }
+
+  .viewport.is-interactive .viewport-host {
+    transition: opacity 160ms var(--ease);
+  }
+}
+
 .axis-widget {
   position: absolute;
   right: var(--shell-pad);
@@ -353,8 +316,8 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   z-index: 3;
   width: var(--axis-widget-size);
   height: var(--axis-widget-size);
-  padding: 8px;
-  border-radius: var(--radius-md);
+  padding: 4px;
+  border-radius: 50%;
   background: var(--scene-widget-bg);
   border: 1px solid var(--scene-widget-border);
   backdrop-filter: var(--glass-filter);
@@ -375,6 +338,7 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   opacity: 1;
   visibility: visible;
   translate: 0 0;
+  transition-duration: var(--motion-slow), 0s, var(--motion-slow), var(--motion-slow);
 }
 
 .shell.is-cinema .axis-widget {
@@ -408,7 +372,10 @@ html.is-macos-overlay-titlebar .titlebar-drag {
 
 .axis-widget-label {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 12px;
+  paint-order: stroke;
+  stroke: var(--bg-surface);
+  stroke-width: 2.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-anchor: middle;
@@ -416,128 +383,163 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   user-select: none;
 }
 
-/* —— Explorer rail (left capsule) —— */
-
-.explorer-rail {
+/* Controls leave the native title bar draggable between buttons. */
+.workspace-bar {
   position: absolute;
-  left: var(--shell-pad);
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 50;
+  z-index: 96;
+  inset: 0 var(--shell-pad) auto;
+  height: var(--titlebar-inset);
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 20px;
-  padding: 24px 12px;
-  border-radius: var(--radius-full);
+  gap: 10px;
+  pointer-events: none;
 }
 
-.rail-actions {
+html.is-macos-overlay-titlebar .workspace-bar {
+  top: calc(var(--titlebar-inset) - var(--bar-button-size));
+  height: var(--bar-button-size);
+}
+
+.workspace-bar button,
+.open-btn {
+  pointer-events: auto;
+}
+
+.workspace-brand {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 20px;
-  width: 100%;
+  gap: 6px;
+  font: 650 17px var(--font-display);
+  letter-spacing: -.045em;
+  color: var(--text);
 }
 
-.rail-settings {
-  flex-shrink: 0;
+.workspace-brand img {
+  width: 31px;
+  height: 31px;
 }
 
-.rail-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-full);
-  color: var(--text-subtle);
-}
-
-.rail-icon-btn:hover {
-  color: var(--accent);
-  background: var(--bg-hover);
-}
-
-.rail-icon-btn.is-active {
-  color: var(--accent);
-}
-
-.rail-icon-btn .material-symbols-outlined {
-  font-size: 22px;
-}
-
-.rail-primary-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-full);
-  background: var(--accent);
-  color: var(--accent-on);
-  box-shadow: 0 4px 16px var(--accent-glow);
-}
-
-.rail-primary-btn:hover {
-  scale: 1.05;
-}
-
-.rail-primary-btn .material-symbols-outlined {
-  font-size: 20px;
-}
-
-.rail-library-slot {
-  display: grid;
-  grid-template-rows: 0fr;
-  width: 100%;
-  overflow: hidden;
-  transition: grid-template-rows var(--motion-slow) var(--ease);
-}
-
-.rail-library-slot:not(.is-visible) {
+.is-starting .workspace-bar,
+.is-welcome .workspace-brand,
+.library-slot:not(.is-visible) {
   display: none;
 }
 
-.rail-library-slot.is-visible {
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-brand span {
+    animation: brand-label 210ms var(--ease) 90ms backwards;
+  }
+
+  @keyframes brand-label {
+    from { opacity: 0; transform: translateX(-5px); }
+  }
+
+  .toolbar-slot .open-btn,
+  .library-slot.is-visible {
+    animation: bar-arrive 200ms var(--ease) backwards;
+  }
+
+  @keyframes bar-arrive {
+    from { opacity: 0; translate: 0 4px; }
+  }
+}
+
+.bar-btn {
+  width: var(--bar-button-size);
+  height: var(--bar-button-size);
+  padding: 0;
   display: grid;
-  grid-template-rows: 1fr;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--text-muted);
 }
 
-.rail-library-toggle {
-  min-height: 0;
-  height: 40px;
+.bar-btn[data-action="settings"] {
+  margin-left: auto;
+}
+
+.bar-btn.is-active {
+  color: var(--selected-fg);
+  background: var(--selected-bg);
+  border-color: var(--border-accent);
+}
+
+.bar-btn:hover,
+.toolbar-slot .open-btn:hover {
+  color: var(--accent);
+  border-color: var(--border-accent);
+  background: var(--bg-raised);
+}
+
+.open-btn {
+  position: relative;
+  isolation: isolate;
   overflow: hidden;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  scale: 0.88;
-  transition:
-    opacity var(--motion-slow) var(--ease),
-    visibility var(--motion-slow) var(--ease),
-    scale var(--motion-slow) var(--ease-spring),
-    color var(--motion-fast) var(--ease),
-    background var(--motion-fast) var(--ease);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: var(--bar-button-size);
+  padding: 0 13px;
+  border-radius: var(--radius-full);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
 }
 
-.rail-library-slot.is-visible .rail-library-toggle {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  scale: 1;
+.open-btn svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  fill: none;
+  flex-shrink: 0;
 }
 
-/* —— Explorer drawer (model list) —— */
+@media (prefers-reduced-motion: no-preference) and (hover: hover) and (pointer: fine) {
+  .open-btn .folder-lid {
+    transform-box: fill-box;
+    transform-origin: center bottom;
+    transition: transform 220ms var(--ease);
+  }
 
-.explorer-drawer {
+  .open-btn:hover .folder-lid {
+    transform: skewX(-9deg) scaleY(.7);
+  }
+
+  .open-btn::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(113deg, transparent 28%, #ffffff15 40%, #ffffff44 49%, transparent 65%);
+    transform: translateX(-100%);
+  }
+
+  .open-btn:hover::before {
+    transform: translateX(100%);
+    transition: transform 500ms cubic-bezier(.22,.61,.36,1);
+  }
+}
+
+.toolbar-slot kbd,
+.open-btn kbd:empty {
+  display: none;
+}
+
+/* Both side panels settle against the closest edge, including on rapid reversals. */
+.explorer-drawer,
+.inspector-panel {
   position: absolute;
-  left: calc(var(--shell-pad) + 72px);
   top: var(--content-top);
   bottom: var(--panel-bottom-bound);
-  z-index: 45;
-  width: var(--explorer-w);
   max-height: none;
-  overflow: hidden;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -545,27 +547,33 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  translate: -12px 0;
+  translate: var(--panel-shift) 0;
   transition:
-    opacity var(--motion-slow) var(--ease),
-    visibility var(--motion-slow) var(--ease),
-    translate var(--motion-slow) var(--ease),
-    bottom var(--motion-slow) var(--ease);
+    opacity 150ms ease,
+    visibility 180ms,
+    translate 180ms var(--ease);
 }
 
-.explorer-drawer.is-visible {
-  z-index: 52;
+:is(.explorer-drawer, .inspector-panel).is-visible:not(.is-collapsed) {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
   translate: 0 0;
+  transition-duration: 180ms, 0s, 270ms;
 }
 
-.explorer-drawer.is-visible.is-collapsed {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  translate: -12px 0;
+/* —— Explorer drawer (model list) —— */
+
+.explorer-drawer {
+  --panel-shift: -24px;
+  left: var(--shell-pad);
+  z-index: 45;
+  width: var(--explorer-w);
+  overflow: hidden;
+}
+
+.explorer-drawer.is-visible {
+  z-index: 52;
 }
 
 .explorer-drawer.is-clear-pop-open {
@@ -577,7 +585,7 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 20px 16px 0;
+  padding: 14px 13px 0 18px;
   margin-bottom: 12px;
   flex-shrink: 0;
   overflow: visible;
@@ -587,8 +595,7 @@ html.is-macos-overlay-titlebar .titlebar-drag {
 .panel-head-text {
   min-width: 0;
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
   gap: 8px;
   flex: 1;
 }
@@ -645,8 +652,8 @@ html.is-macos-overlay-titlebar .titlebar-drag {
 }
 
 .library-clear-pop-btn-primary {
-  color: var(--accent-on);
-  background: var(--accent);
+  background: var(--action-bg);
+  color: var(--action-fg);
 }
 
 .library-clear-pop-btn-primary:hover {
@@ -654,30 +661,117 @@ html.is-macos-overlay-titlebar .titlebar-drag {
 }
 
 .explorer-drawer-title {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-:lang(zh-Hans) .explorer-drawer-title {
-  text-transform: none;
-  letter-spacing: 0.02em;
+.explorer-drawer-title,
+.inspector-label {
+  font-size: 15px;
+  font-weight: 620;
+  letter-spacing: -.025em;
 }
 
 .explorer-drawer-count {
-  font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 550;
+  line-height: 1.65;
+  padding: 0 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--control-hover);
   color: var(--text-muted);
+  border-radius: var(--radius-full);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .explorer-drawer-count:empty {
   display: none;
 }
 
+.library-drop {
+  position: absolute;
+  inset: 16px;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background: var(--accent-soft);
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+.is-dragging-models .library-drop { visibility: visible; opacity: 1; }
+.library-drop .glass-capsule {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 16px 22px;
+  border-radius: var(--radius-lg);
+  font-size: 14px;
+  font-weight: 500;
+}
+.library-drop .material-symbols-outlined { color: var(--accent); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .is-dragging-models .library-drop .glass-capsule {
+    animation: drop-arrive 240ms var(--ease-spring);
+  }
+
+  @keyframes drop-arrive {
+    from { transform: translateY(6px) scale(.96); }
+  }
+}
+
+.library-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 13px 12px;
+}
+
+.library-search {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 8px;
+  height: 34px;
+  color: var(--text-muted);
+  background: var(--control-bg);
+  box-shadow: inset 0 1px 3px #04183d08;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.library-search:focus-within {
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  color: var(--accent);
+}
+
+.library-search .material-symbols-outlined { font-size: 16px; }
+.library-search input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font: 12px var(--font);
+  color: var(--text);
+}
+.library-search input::placeholder { color: var(--text-subtle); }
+.library-filters .panel-toggle[aria-pressed="true"]:enabled {
+  background: var(--bg-active);
+  color: var(--accent);
+}
 .explorer-drawer-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -685,50 +779,20 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 0 16px 16px;
+  padding: 0 9px 12px;
 }
 
 /* —— Inspector panel (right) —— */
 
 .inspector-panel {
-  position: absolute;
+  --panel-shift: 24px;
   right: var(--shell-pad);
-  top: var(--content-top);
-  bottom: var(--panel-bottom-bound);
   z-index: 50;
   width: var(--inspector-w);
-  max-height: none;
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-lg);
-  padding: 0;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  translate: 12px 0;
-  transition:
-    opacity var(--motion-slow) var(--ease),
-    visibility var(--motion-slow) var(--ease),
-    translate var(--motion-slow) var(--ease),
-    bottom var(--motion-slow) var(--ease);
-}
-
-.inspector-panel.is-visible {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  translate: 0 0;
-}
-
-.inspector-panel.is-visible.is-collapsed {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  translate: 12px 0;
 }
 
 .inspector-head {
-  padding: 24px 20px 0 24px;
+  padding: 14px 14px 0 18px;
   margin-bottom: 4px;
   flex-shrink: 0;
 }
@@ -740,30 +804,15 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   gap: 8px;
 }
 
-.inspector-label {
-  display: block;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-subtle);
-}
-
-:lang(zh-Hans) .inspector-label {
-  text-transform: none;
-  letter-spacing: 0.02em;
-}
-
 .inspector-title {
-  margin: 4px 0 0;
-  font-family: var(--font-display);
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--accent);
-  line-height: 1.35;
-  word-break: break-word;
+  margin: 12px 0 0;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  max-height: 4.2em;
+  overflow: auto;
+  color: var(--selected-fg);
 }
 
 .inspector-body {
@@ -774,7 +823,31 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 0 20px 24px 24px;
+  padding: 0 18px 16px;
+}
+
+@media (max-width: 1150px) {
+  .explorer-drawer-head, .inspector-head {
+    padding: 12px 9px 0 13px;
+  }
+
+  .panel-head-text, .explorer-drawer-head {
+    gap: 4px;
+  }
+
+  .inspector-body {
+    padding-inline: 13px;
+  }
+
+  .explorer-drawer-title,
+  .inspector-label {
+    font-size: 14px;
+  }
+
+  .explorer-drawer-count {
+    padding-inline: 4px;
+    font-size: 10px;
+  }
 }
 
 .inspector-body.is-placeholder:empty {
@@ -791,34 +864,36 @@ html.is-macos-overlay-titlebar .titlebar-drag {
   z-index: 50;
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 10px;
   height: var(--bottom-dock-outer-h);
-  padding: 0 28px;
+  padding: 0 10px;
   box-sizing: border-box;
   border-radius: var(--radius-full);
   opacity: 0;
   visibility: hidden;
-  translate: 0 10px;
+  translate: 0 14px;
   transition:
-    opacity var(--motion-slow) var(--ease),
-    visibility var(--motion-slow) var(--ease),
-    translate var(--motion-slow) var(--ease-spring);
+    opacity var(--motion-fast) ease,
+    visibility var(--motion-fast),
+    translate var(--motion-fast) var(--ease);
   pointer-events: none;
 }
 
 .dock-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
 
 .bottom-dock.is-visible {
   opacity: 1;
   visibility: visible;
   translate: 0 0;
+  transition-duration: 160ms, 0s, 280ms;
+  transition-timing-function: var(--ease), linear, var(--ease-spring);
 }
 
-.bottom-dock .dock-btn {
+.bottom-dock.is-visible .dock-btn {
   pointer-events: auto;
 }
 
@@ -933,6 +1008,11 @@ html.is-cinema-cursor-hidden model-viewer {
   color: var(--text);
 }
 
+.cinema-ctrl:hover {
+  color: var(--selected-fg);
+  border-color: var(--border-accent);
+}
+
 .cinema-ctrl.is-paused {
   color: var(--accent);
 }
@@ -950,8 +1030,8 @@ html.is-cinema-cursor-hidden model-viewer {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 56px;
+  width: 36px;
+  height: 52px;
   margin: auto 0;
   padding: 0;
   border-radius: var(--radius-full);
@@ -983,7 +1063,7 @@ html.is-cinema-cursor-hidden model-viewer {
   font-size: 22px;
 }
 
-.shell.is-cinema .explorer-rail,
+.shell.is-cinema .workspace-bar,
 .shell.is-cinema .explorer-drawer,
 .shell.is-cinema .inspector-panel {
   opacity: 0 !important;
@@ -1004,14 +1084,16 @@ html.is-cinema-cursor-hidden model-viewer {
   visibility: hidden;
   pointer-events: none;
   transition:
-    opacity var(--motion-slow) var(--ease),
-    visibility var(--motion-slow) var(--ease),
+    opacity var(--motion-fast) var(--ease),
+    visibility var(--motion-fast),
     background-color var(--motion-slow) var(--ease);
 }
 
 .overlay.is-visible {
   opacity: 1;
   visibility: visible;
+  /* A reparented Open button must be focusable in the very first frame. */
+  transition-duration: var(--motion-fast), 0s, var(--motion-slow);
 }
 
 .overlay.is-empty {
@@ -1036,29 +1118,5 @@ html.is-cinema-cursor-hidden model-viewer {
   to {
     opacity: 1;
     transform: none;
-  }
-}
-
-@keyframes pulse-glow {
-  0%,
-  100% {
-    opacity: 0.55;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.85;
-    transform: scale(1.05);
-  }
-}
-
-@media (max-width: 960px) {
-  :root {
-    --shell-pad: 16px;
-    --explorer-w: 248px;
-    --inspector-w: 256px;
-  }
-
-  .explorer-drawer {
-    left: calc(var(--shell-pad) + 64px);
   }
 }

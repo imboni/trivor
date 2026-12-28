@@ -22,11 +22,11 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import threading
-import time
 from urllib.parse import urlsplit
 import zlib
 
+from browser_test_support import close_test_browser
+from draco_fixture import draco_cube, pack_glb, unpack_glb
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
@@ -45,43 +45,6 @@ const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(
 URL.createObjectURL = value => { const url=create(value); if(value.type==='model/gltf-binary')window.__modelBlobs.add(url); return url; };
 URL.revokeObjectURL = url => { window.__modelBlobs.delete(url); return revoke(url); };
 """
-
-DRACO = r"""
-import fs from 'node:fs'; import vm from 'node:vm'; import { createRequire } from 'node:module';
-const module={exports:{}};
-const source='./node_modules/three/examples/jsm/libs/draco/gltf/draco_encoder.js';
-vm.runInNewContext(fs.readFileSync(source,'utf8'),{module,exports:module.exports,require:createRequire(import.meta.url),process,console,setTimeout,clearTimeout,Buffer,__dirname:new URL('./node_modules/three/examples/jsm/libs/draco/gltf/',import.meta.url).pathname});
-// Emscripten's legacy module is thenable: wrap it to avoid Promise assimilation.
-const {draco}=await new Promise(resolve=>module.exports({onModuleLoaded:d=>resolve({draco:d})}));
-const mesh=new draco.Mesh(), builder=new draco.MeshBuilder(), encoder=new draco.Encoder();
-const positions=new Float32Array([-1,-.6,-.4,1,-.6,-.4,1,.6,-.4,-1,.6,-.4,-1,-.6,.4,1,-.6,.4,1,.6,.4,-1,.6,.4]);
-const indices=new Uint32Array([0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5]);
-const position=builder.AddFloatAttributeToMesh(mesh,draco.POSITION,8,3,positions);
-builder.AddFacesToMesh(mesh,12,indices);encoder.SetAttributeQuantization(draco.POSITION,14);encoder.SetSpeedOptions(5,5);
-const out=new draco.DracoInt8Array(), len=encoder.EncodeMeshToDracoBuffer(mesh,out);
-if(len<=0)throw Error('Draco encoding failed');
-const data=Buffer.alloc(len);for(let i=0;i<len;i++)data[i]=out.GetValue(i);
-fs.writeFileSync(process.argv[2],data); console.log(position);
-for(const x of [out,encoder,builder,mesh])draco.destroy(x);
-"""
-
-
-def unpack_glb(payload):
-    length = struct.unpack_from("<I", payload, 12)[0]
-    doc = json.loads(payload[20:20 + length])
-    binary = payload[28 + length:] if len(payload) > 20 + length else b""
-    return doc, binary
-
-
-def pack_glb(doc, binary=b""):
-    encoded = json.dumps(doc, separators=(",", ":")).encode()
-    encoded += b" " * (-len(encoded) % 4)
-    binary += b"\0" * (-len(binary) % 4)
-    body = struct.pack("<II", len(encoded), 0x4E4F534A) + encoded
-    if binary:
-        body += struct.pack("<II", len(binary), 0x004E4942) + binary
-    return struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body
-
 
 def png():
     def chunk(kind, data):
@@ -106,19 +69,7 @@ def fixtures(destination):
     enormous["accessors"][0]["count"] = 200_000_000
     payloads["budget"] = pack_glb(enormous, binary)
 
-    draco_bin = destination / "draco.bin"
-    encoded = subprocess.run(["node", "--input-type=module", "-", str(draco_bin)], input=DRACO,
-                             cwd=ROOT, text=True, capture_output=True, check=True, timeout=30)
-    draco_position = int(encoded.stdout.strip())
-    draco_doc = json.loads(json.dumps(doc))
-    draco_data = draco_bin.read_bytes()
-    draco_doc["buffers"] = [{"byteLength": len(draco_data)}]
-    draco_doc["bufferViews"] = [{"buffer": 0, "byteLength": len(draco_data)}]
-    for accessor in draco_doc["accessors"]:
-        accessor.pop("bufferView", None)
-    draco_doc["extensionsUsed"] = draco_doc["extensionsRequired"] = ["KHR_draco_mesh_compression"]
-    draco_doc["meshes"][0]["primitives"][0]["extensions"] = {"KHR_draco_mesh_compression": {"bufferView": 0, "attributes": {"POSITION": draco_position}}}
-    payloads["draco"] = pack_glb(draco_doc, draco_data)
+    payloads["draco"] = draco_cube(destination, payloads["cube"])
 
     texture_doc = json.loads(json.dumps(doc))
     uv = struct.pack("<16f", *([0, 0, 1, 0, 1, 1, 0, 1] * 2))
@@ -134,6 +85,16 @@ def fixtures(destination):
     texture_doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = [1, 1, 1, 1]
     texture_doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
     payloads["textured"] = pack_glb(texture_doc, texture_data)
+    # Seven 2K images exceed the thumbnail texture budget. The lightweight
+    # path must keep the colored base material and never decode these images.
+    large = io.BytesIO()
+    Image.new("RGBA", (2048, 2048), (0, 0, 0, 255)).save(large, format="PNG")
+    plain = json.loads(json.dumps(texture_doc))
+    plain["bufferViews"].pop()
+    plain["buffers"][0]["byteLength"] = len(binary + uv)
+    plain["images"] = [{"uri": "data:image/png;base64," + base64.b64encode(large.getvalue()).decode()} for _ in range(7)]
+    plain["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = [1, .1, .05, 1]
+    payloads["texture-budget"] = pack_glb(plain, binary + uv)
     for name, data in payloads.items():
         (destination / (name + ".glb")).write_bytes(data)
 
@@ -145,6 +106,23 @@ def fixtures(destination):
         payloads[name] = (destination / (name + ".glb")).read_bytes()
     assert b"EXT_meshopt_compression" in payloads["meshopt"]
     assert b"KHR_texture_basisu" in payloads["ktx2"] and b"\xabKTX 20\xbb\r\n\x1a\n" in payloads["ktx2"]
+
+    # Native preview and thumbnail harnesses consume these glTF sources. The
+    # browser sees only the packed GLB snapshot produced by the native loader.
+    for name, source in [("embedded", "cube"), ("compressed", "ktx2")]:
+        embedded, data = unpack_glb(payloads[source])
+        buffer = embedded["buffers"][0]
+        buffer["uri"] = "data:application/octet-stream;base64," + base64.b64encode(data[:buffer["byteLength"]]).decode()
+        (destination / (name + ".gltf")).write_text(json.dumps(embedded))
+    sidecar = json.loads(json.dumps(texture_doc))
+    sidecar["bufferViews"].pop()
+    sidecar["buffers"] = [{"uri": "./%E6%A8%A1%E5%9E%8B%20%231.bin", "byteLength": len(binary + uv)}]
+    sidecar["images"] = [{"uri": "color%20map.png"}]
+    (destination / "模型 #1.bin").write_bytes(binary + uv)
+    (destination / "color map.png").write_bytes(image)
+    (destination / "sidecar.gltf").write_text(json.dumps(sidecar))
+    sidecar["buffers"][0]["uri"] = "missing.bin"
+    (destination / "missing.gltf").write_text(json.dumps(sidecar))
     return payloads
 
 
@@ -288,47 +266,6 @@ def serve_models(address, models):
         server.server_close()
 
 
-def close_test_browser(playwright, browser, page, timeout=10):
-    """Bound tool teardown separately from model/rendering deadlines.
-
-    Playwright's public close APIs have no timeout. Its own driver process is
-    the narrow cleanup boundary: terminating it closes only this launch's pipe
-    and browser, never an unrelated user browser session.
-    """
-    driver = playwright._impl_obj._connection._transport._proc
-    forced = threading.Event()
-    started = time.monotonic()
-
-    def terminate_driver():
-        forced.set()
-        print("Test teardown exceeded its deadline; terminating this test's Playwright driver", flush=True)
-        try:
-            # Let the child-process handle check whether it already exited;
-            # avoid signalling a PID that the OS could have reused.
-            driver.terminate()
-        except ProcessLookupError:
-            pass
-
-    watchdog = threading.Timer(timeout, terminate_driver)
-    watchdog.daemon = True
-    watchdog.start()
-    print("Closing test routes, page and browser", flush=True)
-    try:
-        if page is not None and not page.is_closed():
-            page.unroute_all(behavior="ignoreErrors")
-            page.close()
-        browser.close()
-    except Exception:
-        if not forced.is_set():
-            raise
-    finally:
-        watchdog.cancel()
-    result = {"status": "completed", "forcedDriverTermination": forced.is_set(),
-              "elapsedMs": round((time.monotonic() - started) * 1000, 2)}
-    print("Test browser teardown completed" + (" with driver termination" if forced.is_set() else " normally"), flush=True)
-    return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default=os.environ.get("TRIVOR_QUICKLOOK_URL", "http://127.0.0.1:1434"))
@@ -377,7 +314,7 @@ def main():
             executable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         browser = p.chromium.launch(headless=True, executable_path=executable,
                                    args=["--enable-webgl", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
-        page, report = None, None
+        report = None
         try:
             page = browser.new_page(viewport={"width": 900, "height": 640}, color_scheme="light")
             errors, blocked, requests, console_errors = [], [], [], []
@@ -528,6 +465,10 @@ def main():
                                       "standardComparison": standard_result, "disposed": True})
                 print(f"PASS local model {model.name}: ready {ready_ms:.1f} ms, visible canvas, orbit/zoom/Fit and cleanup", flush=True)
 
+            # Release the last reopened model even when no extra local model
+            # was supplied, before closing its WebGL context and the driver.
+            page.evaluate("window.trivorQuickLook.dispose()")
+            assert page.evaluate("window.__modelBlobs.size") == 0
             assert not blocked, blocked
             external_attempts = [url for url in requests if not url.startswith((base + "/", "blob:", "data:"))]
             assert not external_attempts, external_attempts
@@ -542,10 +483,17 @@ def main():
                       "cleanup": {"status": "pending"}}
             (args.output / "result.json").write_text(json.dumps(report, indent=2))
         finally:
-            cleanup = close_test_browser(p, browser, page)
-            if report is not None:
-                report["cleanup"] = cleanup
-                (args.output / "result.json").write_text(json.dumps(report, indent=2))
+            try:
+                cleanup = close_test_browser(p, browser)
+            except Exception as error:
+                if report is not None:
+                    report["cleanup"] = {"status": "failed", "error": str(error)}
+                    (args.output / "result.json").write_text(json.dumps(report, indent=2))
+                raise
+            else:
+                if report is not None:
+                    report["cleanup"] = cleanup
+                    (args.output / "result.json").write_text(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

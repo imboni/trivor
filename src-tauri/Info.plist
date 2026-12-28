@@ -72,6 +72,54 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>PLY Model</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.imboni.trivor.ply</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>ply</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>FBX Model</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.imboni.trivor.fbx</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>fbx</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>COLLADA Model</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.imboni.trivor.dae</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>dae</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>Folder</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
@@ -163,6 +211,60 @@
 				<array><string>stl</string></array>
 				<key>public.mime-type</key>
 				<array><string>model/stl</string></array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.imboni.trivor.ply</string>
+			<key>UTTypeDescription</key>
+			<string>PLY Model</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array><string>ply</string></array>
+				<key>public.mime-type</key>
+				<array><string>application/x-ply</string></array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.imboni.trivor.fbx</string>
+			<key>UTTypeDescription</key>
+			<string>FBX Model</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array><string>fbx</string></array>
+				<key>public.mime-type</key>
+				<array><string>application/x-fbx</string></array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.imboni.trivor.dae</string>
+			<key>UTTypeDescription</key>
+			<string>COLLADA Model</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array><string>dae</string></array>
+				<key>public.mime-type</key>
+				<array><string>model/vnd.collada+xml</string></array>
 			</dict>
 		</dict>
 	</array>

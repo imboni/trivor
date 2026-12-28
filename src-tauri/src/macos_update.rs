@@ -1,5 +1,4 @@
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
@@ -48,22 +47,7 @@ fn validated_downloaded_dmg(dmg_path: &Path, updates_dir: &Path) -> Result<PathB
     }
 
     let mut file = File::open(&dmg_path).map_err(|_| invalid())?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
-    if !metadata.is_file() || metadata.len() < 512 {
-        return Err(invalid());
-    }
-    // Tauri's hdiutil UDZO images use a 512-byte UDIF trailer. Check its magic,
-    // version and size so a renamed script/executable is not passed to opener.
-    // This is format validation, not an authenticity or signing assertion.
-    let mut trailer = [0u8; 12];
-    file.seek(SeekFrom::End(-512)).map_err(|_| invalid())?;
-    file.read_exact(&mut trailer).map_err(|_| invalid())?;
-    if &trailer[..4] != b"koly"
-        || u32::from_be_bytes(trailer[4..8].try_into().unwrap()) != 4
-        || u32::from_be_bytes(trailer[8..12].try_into().unwrap()) != 512
-    {
-        return Err("Downloaded file is not a supported DMG image".into());
-    }
+    super::update_image::validate_image(&mut file)?;
     Ok(dmg_path)
 }
 

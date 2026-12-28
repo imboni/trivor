@@ -22,6 +22,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tauri = { version = "2", features = ["protocol-asset", "http-range", "macos-private-api"] }
 tauri-plugin-opener = "2"
+png = "0.18"
+semver = "1"
+urlencoding = "2"
 ureq = { version = "2", features = ["json"] }
 rfd.workspace = true
 dark-light = "2"
@@ -29,3 +32,12 @@ window-vibrancy = "0.6"
 trivor-core = { path = "../crates/core" }
 trivor-i18n = { path = "../crates/i18n" }
 trivor-loaders = { path = "../crates/loaders" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder",
+    "objc2-uniform-type-identifiers",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["UTType"] }

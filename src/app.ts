@@ -1,5 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   checkForUpdates,
   clearViewerCache,
@@ -14,9 +15,11 @@ import {
   installDownloadedUpdate,
   openExternalUrl,
   pathKind,
+  type PathKind,
   revealModelInFolder,
   prepareViewerModel,
   cancelViewerPreparation,
+  saveCutoutBatch,
   saveCutoutDialog,
   exportModelDialog,
   onLoadProgress,
@@ -30,6 +33,7 @@ import {
 import { mountOverlayTitlebar } from "./titlebar";
 import {
   gltfLoadHint,
+  MODEL_FORMATS,
   isModelPath,
   modelExtension,
   unsupportedModelMessage,
@@ -44,6 +48,7 @@ import {
   formatModelFormat,
   rgbaCss,
 } from "./format";
+import { CutoutSettings } from "./cutout-settings";
 import { CutoutExportError, DEFAULT_CUTOUT_OPTIONS } from "./cutout-export";
 import { CutoutFrameGuide } from "./cutout-frame-guide";
 import { CutoutPreviewPanel } from "./cutout-preview-panel";
@@ -54,15 +59,16 @@ import {
 } from "./cutout-options";
 import {
   copyPngToClipboard,
-  ensurePngFilename,
   pngObjectUrl,
   revokePngObjectUrl,
 } from "./cutout-flow";
 import { activeModelFolderKey, libraryTreeListKey, renderLibraryTree } from "./library-tree";
+import { filterLibrary, updateRecent } from "./library-filter";
 import { LibraryContextMenu } from "./library-menu";
 import { isPathUnderDir, resolveLibraryMenuContext } from "./library-path";
 import {
   bindingFromEvent,
+  formatBindings,
   renderShortcutsSettings,
   ShortcutStore,
   type ShortcutId,
@@ -75,12 +81,14 @@ import {
   watchSystemTheme,
   type ThemePref,
 } from "./theme";
+import { MeshExportDialog } from "./mesh-export-dialog";
+import { AnimationPanel } from "./animation-panel";
 import { AxisOrientationWidget } from "./axis-widget";
 import { invalidateSceneThemeCache } from "./scene-theme";
-import { delay, flushUi } from "./ui";
+import { delay, dockPrism, flushUi } from "./ui";
 import { SceneOptionsStore, type SceneGuideOptions } from "./scene-options";
 import { UpdatePreferencesStore } from "./update-preferences";
-import type { ColorPreset } from "./model-appearance";
+import { canRenderWireframe, type ColorPreset } from "./model-appearance";
 import { ModelViewport, type SavedCamera } from "./viewer";
 import { measureViewportInsets } from "./viewport-framing";
 
@@ -130,6 +138,7 @@ export class App {
   private loadFailure: { path: string; viewerPath: string | null; raw: string } | null =
     null;
   private settingsOpen = false;
+  private focusBeforeModal: HTMLElement | null = null;
   private clearConfirmOpen = false;
   private static readonly POP_MOTION_MS = 200;
 
@@ -139,6 +148,7 @@ export class App {
   private cacheClearPopShown = false;
   private cacheClearPopTimer: ReturnType<typeof setTimeout> | null = null;
   private viewerCacheBytes: number | null = null;
+  private cacheSizeRequest = 0;
   private cacheSizeFetchedForSettings = false;
   private cacheClearing = false;
   private explorerCollapsed = false;
@@ -156,6 +166,9 @@ export class App {
   private folderPath: string | null = null;
   /** Folder roots added via “open folder”; drives the library tree. */
   private libraryRoots: string[] = [];
+  private recentModels: string[] = [];
+  private recentOnly = false;
+  private readonly librarySearch: HTMLInputElement;
   private collapsedFolders = new Set<string>();
   private models: ModelListEntry[] = [];
   private activePath: string | null = null;
@@ -170,6 +183,7 @@ export class App {
   private refinementPercent = 0;
   private sidebarItemAnimating = false;
   private libraryRefreshing = false;
+  private libraryGeneration = 0;
   private dialogOpen = false;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private updateStatusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -193,6 +207,7 @@ export class App {
   private cutoutPreviewOpen = false;
   private cutoutPendingBytes: Uint8Array | null = null;
   private cutoutPreviewUrl: string | null = null;
+  private readonly cutoutSettings: CutoutSettings;
   private cutoutUserOptions: CutoutUserOptions = loadCutoutUserOptions();
   private sceneGuidesSyncedForReady = false;
   private cutoutFrameGuideShown = false;
@@ -202,24 +217,33 @@ export class App {
   private readonly updatePreferences = new UpdatePreferencesStore();
 
   private readonly shell: HTMLElement;
+  private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   private readonly viewport: ModelViewport;
   private readonly cutoutFrameGuide: CutoutFrameGuide;
   private readonly cutoutPreviewPanel: CutoutPreviewPanel;
+  private readonly meshExportDialog: MeshExportDialog;
+  private pendingMeshSource: { path: string; token: number } | null = null;
+  private readonly animationPanel: AnimationPanel;
   private readonly axisWidget: AxisOrientationWidget;
   private readonly libraryMenu: LibraryContextMenu;
   private readonly els: Record<string, HTMLElement>;
 
   constructor(root: HTMLElement) {
     this.shell = document.createElement("div");
-    this.shell.className = "shell";
+    this.shell.className = "shell is-starting";
     this.shell.innerHTML = SHELL_HTML;
     root.appendChild(this.shell);
     mountOverlayTitlebar(this.shell);
 
     const pick = (sel: string) => this.shell.querySelector(sel) as HTMLElement;
+    this.librarySearch = this.shell.querySelector<HTMLInputElement>("[data-bind=library-search]")!;
     this.els = {
-      sidebarOpenFile: pick("[data-action=sidebar-open-file]"),
-      sidebarOpenFolder: pick("[data-action=sidebar-open-folder]"),
+      dropHint: pick("[data-bind=drop-hint]"),
+      libraryRecent: pick("[data-action=library-recent]"),
+      toolWireframe: pick("[data-action=toggle-wireframe]"),
+      openButton: pick("[data-action=open]"),
+      brandMark: pick(".workspace-brand img"),
+      toolbarSlot: pick(".toolbar-slot"),
       settingsBtn: pick("[data-action=settings]"),
       sidebarTitle: pick("[data-bind=sidebar-title]"),
       modelCount: pick("[data-bind=model-count]"),
@@ -241,6 +265,8 @@ export class App {
       cutoutRunBar: pick("[data-bind=cutout-run-bar]"),
       cutoutRunBtn: pick("[data-action=run-cutout-export]"),
       cutoutRunLabel: pick("[data-bind=cutout-run-label]"),
+      cutoutSettings: pick("[data-action=cutout-settings]"),
+      cinemaCutout: pick("[data-action=cinema-cutout]"),
       cutoutMaxEdge: pick("[data-bind=cutout-max-edge]"),
       cutoutSupersampling: pick("[data-bind=cutout-supersampling]"),
       cutoutSizeLabel: pick("[data-bind=cutout-size-label]"),
@@ -326,11 +352,9 @@ export class App {
       linkReleases: pick("[data-bind=link-releases]"),
       linkIssues: pick("[data-bind=link-issues]"),
       linkLicense: pick("[data-bind=link-license]"),
-      perspectiveScene: pick(".perspective-scene"),
       perspectiveGridFar: pick(".perspective-grid--far"),
       perspectiveGridNear: pick(".perspective-grid--near"),
       perspectiveGlow: pick(".perspective-glow"),
-      viewportBg: pick(".viewport-bg"),
       toast: pick("[data-bind=toast]"),
       toastIcon: pick("[data-bind=toast-icon]"),
       toastText: pick("[data-bind=toast-text]"),
@@ -341,9 +365,16 @@ export class App {
     };
 
     this.viewport = new ModelViewport(this.els.viewportHost);
+    this.cutoutSettings = new CutoutSettings(this.shell, (options, batch) => {
+      this.cutoutUserOptions = options;
+      saveCutoutUserOptions(options);
+      if (batch) void this.beginCutoutExport(false, true);
+      this.paintCutoutModeUi();
+      this.cutoutFrameGuide.scheduleUpdate(0);
+    });
     this.cutoutFrameGuide = new CutoutFrameGuide(this.els.viewportHost, {
       getModelViewer: () => (this.phase === "ready" ? this.viewport.element : null),
-      getMaxLongEdge: () => this.cutoutUserOptions.maxLongEdge,
+      getOptions: () => this.cutoutExportOptions(),
     });
     this.cutoutFrameGuide.bind();
     this.cutoutPreviewPanel = new CutoutPreviewPanel({
@@ -362,7 +393,7 @@ export class App {
     this.libraryMenu = new LibraryContextMenu(this.shell);
     this.libraryMenu.setHandler((action, ctx) => {
       if (action === "show-in-folder" && ctx.revealPath) {
-        void revealModelInFolder(ctx.revealPath);
+        void revealModelInFolder(ctx.revealPath).catch(() => this.showToast(this.ui.error_path_unavailable, "error"));
         return;
       }
       if (action === "refresh-folder" && ctx.folderDir) {
@@ -372,6 +403,20 @@ export class App {
       if (action === "refresh-library") {
         void this.refreshLibrary();
       }
+    });
+    this.meshExportDialog = new MeshExportDialog(this.shell);
+    this.animationPanel = new AnimationPanel(
+      this.shell, this.viewport.animation, () => this.scheduleFramingInsets(),
+      () => this.showToast(this.ui.animation_failed, "error"),
+    );
+    let lastAnimationPose = "";
+    this.viewport.animation.subscribe((state) => {
+      const pose = state.paused && !state.locked
+        ? JSON.stringify([state.name, state.currentTime]) : "moving";
+      if (pose === lastAnimationPose) return;
+      lastAnimationPose = pose;
+      this.paintCutoutModeUi();
+      if (this.cutoutFrameGuideShown) this.cutoutFrameGuide.scheduleUpdate(0);
     });
     this.viewport.attachWheelSurface(this.els.viewportMain);
     this.bind();
@@ -408,14 +453,25 @@ export class App {
     await onLoadProgress((p) => this.handleModelProgress("parse", p));
     await onPackProgress((p) => this.handleModelProgress("pack", p));
     await listen<string>("menu-action", (e) => this.onMenuAction(e.payload));
-    await listen<string>("open-path", (e) => {
-      void this.handleExternalOpen(e.payload);
+    // Finder can deliver another selection between the native handoff and
+    // resolution of completeStartup. Keep the order without decoding each file.
+    let startupQueue: string[] | null = [];
+    await listen<string[] | string>("open-path", (e) => {
+      const paths = Array.isArray(e.payload) ? e.payload : [e.payload];
+      if (startupQueue) startupQueue = startupQueue.concat(paths);
+      else void this.openDroppedPaths(paths);
     });
-    const pendingOpens = await completeStartup();
-    for (const path of pendingOpens) {
-      await this.handleExternalOpen(path);
-    }
+    await getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (payload.type === "over") return;
+      const allowed = !this.dialogOpen && !this.settingsOpen && !this.meshExportDialog.open &&
+        !this.cutoutSettings.open && !this.cutoutPreviewOpen && !this.cutoutExporting && !this.modelExporting;
+      this.shell.classList.toggle("is-dragging-models", allowed && payload.type === "enter");
+      if (allowed && payload.type === "drop") void this.openDroppedPaths(payload.paths);
+    });
     document.addEventListener("keydown", (e) => this.onKey(e));
+    const pendingOpens = (await completeStartup()).concat(startupQueue);
+    startupQueue = null;
+    if (pendingOpens.length) await this.openDroppedPaths(pendingOpens);
     this.paint();
     void this.checkForUpdatesOnStartup();
   }
@@ -486,12 +542,10 @@ export class App {
   }
 
   private onMenuAction(action: string): void {
+    if (this.meshExportDialog.open || this.cutoutSettings.open || this.cutoutPreviewOpen) return;
     switch (action) {
       case "open-file":
-        void this.pickFile();
-        break;
-      case "open-folder":
-        void this.pickFolder();
+        void this.pickModelOrFolder();
         break;
       case "settings":
         this.openSettings();
@@ -524,6 +578,12 @@ export class App {
       case "export-model":
         void this.exportActiveModel();
         break;
+      case "export-model-stl":
+        this.openMeshExport("stl");
+        break;
+      case "export-model-obj":
+        this.openMeshExport("obj");
+        break;
       case "export-model-gltf":
         void this.exportActiveModel("gltf");
         break;
@@ -534,8 +594,7 @@ export class App {
 
   private bind(): void {
     this.els.refinementStop.addEventListener("click", () => this.stopRefinement());
-    this.els.sidebarOpenFile.addEventListener("click", () => void this.pickFile());
-    this.els.sidebarOpenFolder.addEventListener("click", () => void this.pickFolder());
+    this.els.openButton.addEventListener("click", () => void this.pickModelOrFolder());
     this.els.settingsBtn.addEventListener("click", () => {
       this.openSettings();
     });
@@ -572,21 +631,9 @@ export class App {
           this.paintCacheSection();
         }
       }
-      if ((e.target as HTMLElement) === this.els.settingsBackdrop) {
-        this.settingsOpen = false;
-        this.cacheConfirmOpen = false;
-        this.cacheSizeFetchedForSettings = false;
-        this.shortcutRecording = null;
-        this.paint();
-      }
+      if (e.target === this.els.settingsBackdrop) this.closeSettings();
     });
-    this.els.closeSettings.addEventListener("click", () => {
-      this.settingsOpen = false;
-      this.cacheConfirmOpen = false;
-      this.cacheSizeFetchedForSettings = false;
-      this.shortcutRecording = null;
-      this.paint();
-    });
+    this.els.closeSettings.addEventListener("click", () => this.closeSettings());
     this.bindSettingsActions();
 
     this.els.updateBannerDismissBtn?.addEventListener("click", () => this.dismissUpdateBanner());
@@ -624,6 +671,11 @@ export class App {
       this.resetView();
       this.viewport.focus();
     });
+    this.els.cutoutSettings.addEventListener("click", () => this.cutoutSettings.show(this.ui, this.cutoutUserOptions));
+    this.els.cinemaCutout.addEventListener("click", () => {
+      this.toggleCutoutMode();
+      this.viewport.focus();
+    });
     this.els.toolToggleCutout.addEventListener("click", () => {
       this.toggleCutoutMode();
       this.viewport.focus();
@@ -634,7 +686,7 @@ export class App {
     });
     this.els.cutoutMaxEdge.addEventListener("change", () => {
       const select = this.els.cutoutMaxEdge as HTMLSelectElement;
-      const value = select.value === "4096" ? 4096 : 2048;
+      const value = select.value === "4096" ? 4096 : select.value === "1024" ? 1024 : 2048;
       this.cutoutUserOptions = { ...this.cutoutUserOptions, maxLongEdge: value };
       saveCutoutUserOptions(this.cutoutUserOptions);
       this.cutoutFrameGuide.scheduleUpdate(0);
@@ -669,6 +721,12 @@ export class App {
       this.paint();
       this.viewport.focus();
     });
+    this.els.toolWireframe.addEventListener("click", () => {
+      this.sceneOptions.toggle("wireframe");
+      this.applySceneOptions();
+      this.paint();
+      this.viewport.focus();
+    });
     this.els.toolSceneGuides.addEventListener("click", () => {
       this.sceneOptions.toggle("showGuides");
       this.applySceneOptions();
@@ -679,7 +737,7 @@ export class App {
     this.els.sceneOptionsList.addEventListener("click", (e) => {
       const reset = (e.target as HTMLElement).closest("[data-action=reset-appearance]");
       if (reset) {
-        this.sceneOptions.set({ colorPreset: "original", modelOpacity: 1 });
+        this.sceneOptions.set({ colorPreset: "original", wireframe: false, modelOpacity: 1, hue: 0, saturation: 0, lightness: 0 });
         this.applySceneOptions();
         this.paintSceneSettings(true);
         return;
@@ -687,7 +745,7 @@ export class App {
       const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-scene-option]");
       if (!btn) return;
       const key = btn.dataset.sceneOption;
-      if (key !== "previewGrid" && key !== "showGuides") return;
+      if (key !== "previewGrid" && key !== "showGuides" && key !== "wireframe") return;
       this.sceneOptions.toggle(key);
       this.applySceneOptions();
       if (this.settingsOpen) this.syncSceneSettingsUi();
@@ -704,7 +762,13 @@ export class App {
     });
     this.els.sceneOptionsList.addEventListener("input", (e) => {
       const target = e.target as HTMLElement;
-      if (target.dataset.appearanceOpacity !== undefined) {
+      const channel = target.dataset.appearanceChannel;
+      if (channel === "hue" || channel === "saturation" || channel === "lightness") {
+        const value = (target as HTMLInputElement).valueAsNumber;
+        this.sceneOptions.set({ [channel]: value });
+        target.parentElement!.querySelector("output")!.textContent = String(value) + (channel === "hue" ? "°" : "%");
+        this.applySceneOptions();
+      } else if (target.dataset.appearanceOpacity !== undefined) {
         const opacity = Number((target as HTMLInputElement).value) / 100;
         this.sceneOptions.set({ modelOpacity: opacity });
         this.applySceneOptions();
@@ -764,22 +828,37 @@ export class App {
         this.paintCacheSection();
       }
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape") return;
-      if (this.clearConfirmOpen) {
-        this.dismissExplorerPopovers();
-        return;
-      }
-      this.libraryMenu.hide();
-      if (this.cacheConfirmOpen && this.settingsOpen) {
-        this.cacheConfirmOpen = false;
-        this.paintCacheSection();
-      }
-    });
     this.els.clearConfirmPop.addEventListener("click", (e) => e.stopPropagation());
     this.els.collapseExplorer.addEventListener("click", () => this.toggleExplorerCollapsed());
     this.els.collapseInspector.addEventListener("click", () => this.toggleInspectorCollapsed());
 
+    const filterChanged = () => {
+      this.dismissExplorerPopovers();
+      this.paintSidebar();
+      this.els.sidebarBody.scrollTop = 0;
+    };
+    this.librarySearch.addEventListener("input", filterChanged);
+    this.librarySearch.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.librarySearch.value) {
+          this.librarySearch.value = "";
+          filterChanged();
+        } else this.viewport.focus();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        this.els.sidebarBody.querySelector<HTMLButtonElement>("[data-action=select-model]")?.click();
+      } else if (this.shortcuts.match(e) === "library_search") {
+        e.preventDefault();
+        this.librarySearch.select();
+      }
+    });
+    this.els.libraryRecent.addEventListener("click", () => {
+      this.recentOnly = !this.recentOnly;
+      filterChanged();
+    });
     this.els.sidebarBody.addEventListener("contextmenu", (e) => {
       if (this.libraryRefreshing) return;
       const target = e.target as HTMLElement;
@@ -860,97 +939,56 @@ export class App {
   }
 
   private bindParallax(): void {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-    const scene = this.els.perspectiveScene;
-    const layerFar = this.els.perspectiveGridFar;
-    const layerNear = this.els.perspectiveGridNear;
-    const glow = this.els.perspectiveGlow;
-    const viewportBg = this.els.viewportBg;
-    if (!scene || !layerFar || !layerNear || !glow || !viewportBg) return;
-
-    const target = { x: 0, y: 0 };
-    const current = { x: 0, y: 0 };
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let ticking = false;
+    const reduced = this.reducedMotion;
+    const { perspectiveGridNear: near, perspectiveGridFar: far, perspectiveGlow: glow } = this.els;
     let dormant = false;
-    const epsilon = 0.0008;
-
-    const applyParallax = (): void => {
-      const tiltX = 61 + current.y * -1.6;
-      const driftX = current.x * 22;
-      const driftZ = current.y * 12;
-      const glowX = 50 + current.x * 14;
-      const glowY = 70 + current.y * 6;
-
-      scene.style.perspectiveOrigin = `${50 + current.x * 7}% ${30 + current.y * 5}%`;
-      glow.style.setProperty("--grid-glow-x", `${glowX}%`);
-      glow.style.setProperty("--grid-glow-y", `${glowY}%`);
-
-      layerNear.style.transform =
-        `rotateX(${tiltX}deg) rotateZ(${current.x * -0.7}deg) translate3d(${driftX}px, -150px, ${driftZ}px)`;
-      layerFar.style.transform =
-        `rotateX(${tiltX}deg) rotateZ(${current.x * -0.35}deg) translate3d(${driftX * 0.4}px, -150px, ${driftZ * 0.4 - 70}px)`;
+    let frame = 0;
+    let x = 0;
+    let y = 0;
+    const reset = (): void => {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      near.style.transform = far.style.transform = glow.style.transform = "";
     };
 
-    const needsTick = (): boolean =>
-      Math.abs(target.x - current.x) > epsilon || Math.abs(target.y - current.y) > epsilon;
-
-    const tick = (): void => {
-      ticking = false;
-      current.x += (target.x - current.x) * 0.07;
-      current.y += (target.y - current.y) * 0.07;
-      applyParallax();
-      if (needsTick()) scheduleTick();
-    };
-
-    const scheduleTick = (): void => {
-      if (ticking) return;
-      ticking = true;
-      requestAnimationFrame(tick);
-    };
-
-    const markActive = (): void => {
-      viewportBg.classList.remove("is-grid-idle");
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => viewportBg.classList.add("is-grid-idle"), 2200);
-    };
-
-    const onMove = (e: MouseEvent): void => {
-      if (dormant) return;
-      target.x = e.clientX / window.innerWidth - 0.5;
-      target.y = e.clientY / window.innerHeight - 0.5;
-      markActive();
-      scheduleTick();
-    };
-
-    this.setGridParallaxDormant = (next: boolean): void => {
-      if (dormant === next) return;
+    this.setGridParallaxDormant = (next) => {
+      if (!dormant && next) reset();
       dormant = next;
-      viewportBg.classList.toggle("is-grid-dormant", next);
-      if (next) {
-        target.x = 0;
-        target.y = 0;
-        viewportBg.classList.add("is-grid-idle");
-        if (idleTimer) clearTimeout(idleTimer);
-        scheduleTick();
-      }
     };
-
-    window.addEventListener("mousemove", onMove, { passive: true });
-    viewportBg.classList.add("is-grid-idle");
+    reduced.addEventListener("change", () => {
+      reset();
+      if (reduced.matches) {
+        for (const animation of this.els.brandMark.getAnimations()) animation.cancel();
+      }
+    });
+    window.addEventListener("mousemove", (event) => {
+      if (dormant || reduced.matches) return;
+      x = event.clientX / window.innerWidth - 0.5;
+      y = event.clientY / window.innerHeight - 0.5;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        near.style.transform = `translate3d(${x * 20}px, ${y * 12}px, 0)`;
+        far.style.transform = `translate3d(${x * 9}px, ${y * 6}px, 0)`;
+        glow.style.transform = `translate3d(${x * -26}px, ${y * -12}px, 0)`;
+      });
+    }, { passive: true });
   }
 
   private applyUi(): void {
+    this.meshExportDialog.setUi(this.ui);
+    this.animationPanel.setUi(this.ui);
     document.documentElement.lang = this.ui.locale;
     document.title = this.ui.window_title;
-    this.els.sidebarOpenFile.title = this.ui.open_file;
-    this.els.sidebarOpenFile.setAttribute("aria-label", this.ui.open_file);
-    this.els.sidebarOpenFolder.title = this.ui.open_folder;
-    this.els.sidebarOpenFolder.setAttribute("aria-label", this.ui.open_folder);
     this.els.settingsBtn.title = this.ui.settings;
     this.els.settingsBtn.setAttribute("aria-label", this.ui.settings);
     this.els.sidebarTitle.textContent = this.ui.sidebar_models;
+    this.els.dropHint.textContent = this.ui.library_drop;
+    this.librarySearch.placeholder = this.ui.library_search;
+    this.librarySearch.setAttribute("aria-label", this.ui.library_search);
+    this.els.libraryRecent.title = this.ui.library_recent;
+    this.els.libraryRecent.setAttribute("aria-label", this.ui.library_recent);
+    this.els.toolWireframe.setAttribute("aria-label", this.ui.scene_wireframe);
     this.els.inspectorLabel.textContent = this.ui.inspector_title;
     this.els.settingsTitle.textContent = this.ui.settings;
     this.els.languageLabel.textContent = this.ui.language;
@@ -989,6 +1027,10 @@ export class App {
     this.els.toolFitView.setAttribute("aria-label", this.ui.tool_fit_view);
     this.els.toolResetView.title = this.ui.tool_reset_view;
     this.els.toolResetView.setAttribute("aria-label", this.ui.tool_reset_view);
+    this.els.cinemaCutout.title = this.ui.tool_export_cutout;
+    this.els.cinemaCutout.setAttribute("aria-label", this.ui.tool_export_cutout);
+    this.els.cutoutSettings.title = this.ui.cutout_settings;
+    this.els.cutoutSettings.setAttribute("aria-label", this.ui.cutout_settings);
     this.els.toolToggleCutout.title = this.ui.tool_export_cutout;
     this.els.toolToggleCutout.setAttribute("aria-label", this.ui.tool_export_cutout);
     this.els.cutoutRunLabel.textContent = this.ui.cutout_create;
@@ -1046,13 +1088,16 @@ export class App {
     delete this.els.overlay.dataset.overlayKind;
   }
 
-  private paintModelCount(): void {
+  private paintModelCount(visible = this.models.length): void {
     const el = this.els.modelCount;
     const empty = this.models.length === 0;
     if (empty) {
       el.textContent = "";
+    } else if (visible !== this.models.length) {
+      el.textContent = `${visible} / ${this.models.length}`;
     } else {
-      el.textContent = formatModelCount(this.ui.model_count, this.models.length, this.ui.locale);
+      const template = this.models.length === 1 ? this.ui.single_model_count : this.ui.model_count;
+      el.textContent = formatModelCount(template, this.models.length, this.ui.locale);
     }
     const clearBtn = this.els.clearLibrary as HTMLButtonElement;
     clearBtn.disabled = empty;
@@ -1098,18 +1143,32 @@ export class App {
   }
 
   private onKey(e: KeyboardEvent): void {
+    if (this.meshExportDialog.open || this.cutoutSettings.open || e.isComposing) return;
     if (this.shortcutRecording) {
       this.handleShortcutRecord(e);
       return;
     }
 
     if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      this.libraryMenu.hide();
+      if (this.clearConfirmOpen || this.cacheConfirmOpen) {
+        e.preventDefault();
+        if (this.clearConfirmOpen) {
+          this.dismissExplorerPopovers();
+          this.els.clearLibrary.focus();
+        } else {
+          this.cacheConfirmOpen = false;
+          this.paintCacheSection();
+          this.els.clearCacheBtn.focus({ preventScroll: true });
+        }
+        return;
+      }
       if (this.cutoutFlowOpen()) {
         e.preventDefault();
         this.closeCutoutFlow();
         return;
       }
-      if (this.cutoutMode) {
+      if (this.cutoutMode && !this.settingsOpen) {
         e.preventDefault();
         this.setCutoutMode(false);
         return;
@@ -1134,10 +1193,14 @@ export class App {
 
     const action = this.shortcuts.match(e);
     if (!action) return;
+    // The folder-only shortcut no longer has a separate native menu item.
+    const openShortcut = (action === "open_file" || action === "open_folder") && (e.metaKey || e.ctrlKey);
+    if (!openShortcut && e.key !== "Escape" && e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || e.target.matches("input, textarea, select"))) return;
 
     if (action === "close_settings") {
       e.preventDefault();
-      if (this.cinemaMode) {
+      if (this.cinemaMode && !this.settingsOpen) {
         this.setCinemaMode(false);
         return;
       }
@@ -1150,23 +1213,28 @@ export class App {
         this.paintCacheSection();
         return;
       }
-      if (this.settingsOpen) {
-        this.settingsOpen = false;
-        this.paint();
-      }
+      if (this.settingsOpen) this.closeSettings();
       return;
     }
 
+    if (this.cutoutPreviewOpen && action !== "cutout_copy") return;
+    if (this.settingsOpen && action !== "settings") return;
     if (this.runShortcut(action)) e.preventDefault();
   }
 
   private runShortcut(action: ShortcutId): boolean {
     switch (action) {
       case "open_file":
-        void this.pickFile();
+        void this.pickModelOrFolder();
+        return true;
+      case "library_search":
+        if (!this.models.length || this.cinemaMode || this.cutoutMode) return false;
+        if (this.explorerCollapsed) this.toggleExplorerCollapsed();
+        this.librarySearch.focus();
+        this.librarySearch.select();
         return true;
       case "open_folder":
-        void this.pickFolder();
+        void this.pickModelOrFolder("folder");
         return true;
       case "settings":
         this.openSettings();
@@ -1192,8 +1260,9 @@ export class App {
         this.setCinemaMode(!this.cinemaMode);
         return true;
       case "cutout_copy":
-        if (!this.cutoutPreviewOpen || !this.cutoutPendingBytes) return false;
-        void this.copyCutoutToClipboard();
+        if (this.cutoutPreviewOpen && this.cutoutPendingBytes) void this.copyCutoutToClipboard();
+        else if (this.phase === "ready" && !this.settingsOpen) void this.beginCutoutExport(true);
+        else return false;
         return true;
       case "export_model":
         if (this.phase !== "ready") return false;
@@ -1233,6 +1302,11 @@ export class App {
   }
 
   private paintShortcutsSection(): void {
+    const button = this.els.openButton;
+    const bindings = this.shortcuts.bindingsFor("open_file");
+    button.querySelector("span")!.textContent = this.ui.open_file;
+    button.querySelector("kbd")!.textContent = formatBindings(bindings.slice(0, 1));
+    button.title = [this.ui.file_dialog_filter, formatBindings(bindings)].filter(Boolean).join("   ");
     const copy = {
       section: this.ui.settings_shortcuts,
       categoryGeneral: this.ui.shortcuts_category_general,
@@ -1256,8 +1330,17 @@ export class App {
     )) {
       const key = btn.dataset.sceneOption as keyof SceneGuideOptions | undefined;
       if (!key) continue;
-      btn.setAttribute("aria-checked", opts[key] ? "true" : "false");
+      if (key === "wireframe") {
+        const limited = this.wireframeLimited();
+        btn.toggleAttribute("disabled", limited);
+        btn.title = limited ? this.ui.wireframe_limit : this.ui.scene_wireframe;
+        btn.setAttribute("aria-checked", String(opts.wireframe && !limited));
+      } else btn.setAttribute("aria-checked", String(opts[key]));
     }
+  }
+
+  private wireframeLimited(): boolean {
+    return this.phase === "ready" && !canRenderWireframe(this.viewport.element);
   }
 
   private paintSceneSettings(rebuild = false): void {
@@ -1269,7 +1352,10 @@ export class App {
     const rows: { key: keyof SceneGuideOptions; label: string; icon: string }[] = [
       { key: "previewGrid", label: this.ui.scene_preview_grid, icon: "grid_on" },
       { key: "showGuides", label: this.ui.scene_guides, icon: "open_with" },
+      { key: "wireframe", label: this.ui.scene_wireframe, icon: "polyline" },
     ];
+    const channels = ["hue", "saturation", "lightness"] as const;
+    const presets = ["original", "clay", "warm", "cool", "vintage", "contrast", "mono"] as const;
     this.els.sceneOptionsList.innerHTML = `${rows
       .map(({ key, label, icon }) => {
         const on = opts[key];
@@ -1299,12 +1385,19 @@ export class App {
         <label class="settings-scene-appearance-row">
           <span class="settings-scene-row-text">${escapeHtml(this.ui.scene_appearance_preset)}</span>
           <select class="settings-scene-select" data-appearance-preset="1">
-            <option value="original"${opts.colorPreset === "original" ? " selected" : ""}>${escapeHtml(this.ui.appearance_original)}</option>
-            <option value="clay"${opts.colorPreset === "clay" ? " selected" : ""}>${escapeHtml(this.ui.appearance_clay)}</option>
-            <option value="warm"${opts.colorPreset === "warm" ? " selected" : ""}>${escapeHtml(this.ui.appearance_warm)}</option>
-            <option value="cool"${opts.colorPreset === "cool" ? " selected" : ""}>${escapeHtml(this.ui.appearance_cool)}</option>
+            ${presets.map((preset) =>
+              `<option value="${preset}"${opts.colorPreset === preset ? " selected" : ""}>${escapeHtml(this.ui[`appearance_${preset}`])}</option>`,
+            ).join("")}
           </select>
         </label>
+        ${channels.map((key) => {
+          const limit = key === "hue" ? 180 : 100;
+          return `<label class="settings-scene-appearance-row">
+            <span class="settings-scene-row-text">${escapeHtml(this.ui[`appearance_${key}`])}</span>
+            <input type="range" min="-${limit}" max="${limit}" value="${opts[key]}" data-appearance-channel="${key}">
+            <output>${opts[key]}${key === "hue" ? "°" : "%"}</output>
+          </label>`;
+        }).join("")}
         <label class="settings-scene-appearance-row">
           <span class="settings-scene-row-text">${escapeHtml(this.ui.scene_appearance_opacity)}</span>
           <input
@@ -1319,6 +1412,7 @@ export class App {
         </label>
         <button type="button" class="btn btn-secondary" data-action="reset-appearance">${escapeHtml(this.ui.scene_appearance_reset)}</button>
       </div>`;
+    this.syncSceneSettingsUi(opts);
   }
 
   private paintUpdateSettings(rebuild = false): void {
@@ -1406,9 +1500,44 @@ export class App {
   }
 
   private openSettings(): void {
+    if (this.settingsOpen) return;
     this.dismissExplorerPopovers();
     this.settingsOpen = true;
     this.paint();
+    this.syncModalFocus();
+  }
+
+  private closeSettings(): void {
+    this.settingsOpen = false;
+    this.cacheConfirmOpen = false;
+    this.cacheSizeFetchedForSettings = false;
+    this.shortcutRecording = null;
+    this.paint();
+    this.syncModalFocus();
+  }
+
+  private syncModalFocus(): void {
+    const { cutoutBackdrop, settingsBackdrop, cacheClearConfirm, toast } = this.els;
+    const modal = this.cutoutPreviewOpen ? cutoutBackdrop : this.settingsOpen ? settingsBackdrop : null;
+    if (modal && !this.focusBeforeModal) {
+      this.focusBeforeModal = document.activeElement instanceof HTMLElement
+        ? document.activeElement : this.els.viewportHost;
+    }
+    // The cache confirmation lives outside the scrollable settings panel.
+    for (const child of this.shell.children) {
+      if (!(child instanceof HTMLElement) || child instanceof HTMLDialogElement || child === toast) continue;
+      child.inert = !!modal && child !== modal && !(modal === settingsBackdrop && child === cacheClearConfirm);
+    }
+    if (modal) {
+      const initial = this.cutoutPreviewOpen ? this.els.cutoutPreviewCancel : this.els.closeSettings;
+      initial.focus({ preventScroll: true });
+    } else {
+      const previous = this.focusBeforeModal;
+      this.focusBeforeModal = null;
+      if (previous && previous !== document.body && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    }
   }
 
   private syncFadePop(opts: {
@@ -1525,9 +1654,14 @@ export class App {
   }
 
   private async refreshViewerCacheSize(): Promise<void> {
+    if (this.cacheClearing) return;
+    const request = ++this.cacheSizeRequest;
     try {
-      this.viewerCacheBytes = await viewerCacheSize();
+      const bytes = await viewerCacheSize();
+      if (request !== this.cacheSizeRequest) return;
+      this.viewerCacheBytes = bytes;
     } catch {
+      if (request !== this.cacheSizeRequest) return;
       this.viewerCacheBytes = 0;
     }
     this.paintCacheSection();
@@ -1539,6 +1673,7 @@ export class App {
       return;
     }
     this.cacheClearing = true;
+    this.cacheSizeRequest++;
     this.cacheConfirmOpen = false;
     this.paintCacheSection();
     try {
@@ -1554,9 +1689,10 @@ export class App {
       this.showToast(message, result.bytes_cleared > 0 ? "success" : "default");
     } catch {
       this.showToast(this.ui.clear_cache_failed, "error");
-      void this.refreshViewerCacheSize();
+      this.viewerCacheBytes = null;
     } finally {
       this.cacheClearing = false;
+      if (this.viewerCacheBytes === null) void this.refreshViewerCacheSize();
       this.paintCacheSection();
     }
   }
@@ -1564,19 +1700,23 @@ export class App {
   private applySceneOptions(force = false): void {
     if (this.phase !== "ready") return;
     const opts = this.sceneOptions.get();
+    this.cutoutFrameGuide.scheduleUpdate();
     this.viewport.syncSceneGuides(
       { previewGrid: opts.previewGrid, showGuides: opts.showGuides },
       force,
     );
     this.viewport.syncModelAppearance(
-      { preset: opts.colorPreset, opacity: opts.modelOpacity },
+      { preset: opts.colorPreset, opacity: opts.modelOpacity, wireframe: opts.wireframe,
+        hue: opts.hue, saturation: opts.saturation, lightness: opts.lightness },
       force,
     );
   }
 
-  private syncSceneGuidesAfterModelReady(): void {
+  private syncSceneGuidesAfterModelReady(force = true): void {
     this.sceneGuidesSyncedForReady = false;
-    this.applySceneOptions(true);
+    this.applySceneOptions(force);
+    this.paintWireframeButton();
+    if (this.settingsOpen) this.syncSceneSettingsUi();
     this.sceneGuidesSyncedForReady = true;
   }
 
@@ -1595,17 +1735,21 @@ export class App {
         this.inspectorCollapsed = this.cutoutPanelsSnapshot.inspector;
         this.cutoutPanelsSnapshot = null;
       }
+      this.cutoutSettings.close();
       this.closeCutoutFlow();
       this.cutoutFrameGuide.cancelSchedule();
       this.cutoutFrameGuide.setVisible(false);
       this.cutoutFrameGuideShown = false;
     }
     this.cutoutMode = enabled;
-    this.paintCutoutModeUi();
-    if (!enabled && this.phase === "ready") {
-      this.resetView();
-      this.applySceneOptions(true);
+    if (this.cinemaMode) {
+      this.clearCinemaIdleTimer();
+      this.clearCinemaChromeTimer();
+      this.setCinemaChromeIdle(false);
+      this.viewport.setAutoRotate(!enabled && !this.cinemaRotatePaused && this.phase === "ready");
+      if (!enabled) this.scheduleCinemaChromeHide();
     }
+    this.paintCutoutModeUi();
     this.paint();
   }
 
@@ -1621,14 +1765,22 @@ export class App {
     const active = this.cutoutMode && this.phase === "ready";
     this.shell.classList.toggle("is-cutout-mode", active);
     this.els.toolToggleCutout.classList.toggle("is-active", active);
+    this.els.cinemaCutout.classList.toggle("is-active", active);
+    this.els.cinemaCutout.setAttribute("aria-pressed", String(active));
+    this.els.toolToggleCutout.setAttribute("aria-pressed", String(active));
+    (this.els.cinemaToggleRotate as HTMLButtonElement).disabled = active;
+    (this.els.cutoutSettings as HTMLButtonElement).disabled = this.cutoutExporting;
     (this.els.cutoutRunBtn as HTMLButtonElement).disabled = this.cutoutExporting;
     (this.els.cutoutMaxEdge as HTMLSelectElement).disabled = this.cutoutExporting;
     (this.els.cutoutSupersampling as HTMLInputElement).disabled = this.cutoutExporting;
     const showFrame =
+      this.cutoutUserOptions.crop === "silhouette" && !this.cutoutUserOptions.autoFit &&
       this.cutoutMode &&
       this.phase === "ready" &&
       !this.cutoutFlowOpen() &&
-      !this.cutoutExporting;
+      !this.cutoutExporting &&
+      this.viewport.animation.state.paused &&
+      !this.viewport.animation.state.locked;
     if (showFrame !== this.cutoutFrameGuideShown) {
       this.cutoutFrameGuideShown = showFrame;
       this.cutoutFrameGuide.setVisible(showFrame);
@@ -1643,16 +1795,9 @@ export class App {
   private cutoutExportOptions() {
     return {
       ...DEFAULT_CUTOUT_OPTIONS,
-      maxLongEdge: this.cutoutUserOptions.maxLongEdge,
-      superSampling: this.cutoutUserOptions.superSampling,
+      ...this.cutoutUserOptions,
+      background: this.cutoutUserOptions.solid ? this.cutoutUserOptions.color : null,
     };
-  }
-
-  private cutoutDefaultFilename(): string {
-    if (!this.activePath) return "cutout.png";
-    const base = this.activePath.split(/[/\\]/).pop() ?? "model";
-    const stem = base.replace(/\.[^.]+$/, "");
-    return `${stem}-cutout.png`;
   }
 
   private cutoutFlowOpen(): boolean {
@@ -1672,45 +1817,83 @@ export class App {
 
   private paintCutoutModals(): void {
     const open = this.cutoutFlowOpen();
+    const changed = this.els.cutoutBackdrop.classList.contains("hidden") === open;
     this.els.cutoutBackdrop.classList.toggle("hidden", !open);
     this.els.cutoutPreviewPanel.classList.toggle("hidden", !this.cutoutPreviewOpen);
     if (this.cutoutPreviewOpen && this.cutoutPreviewUrl) {
       this.cutoutPreviewPanel.show(this.cutoutPreviewUrl);
     }
+    if (changed) this.syncModalFocus();
   }
 
-  private async beginCutoutExport(): Promise<void> {
-    if (this.cutoutExporting) return;
-    if (this.phase !== "ready" || !this.cutoutMode) {
+  private async beginCutoutExport(quickCopy = false, batch = false): Promise<void> {
+    if (this.cutoutExporting || this.cutoutPreviewOpen) return;
+    if (this.phase !== "ready" || !this.activePath || (!quickCopy && !this.cutoutMode)) {
       this.showToast(this.ui.cutout_no_model);
       return;
     }
-
-    this.cutoutExporting = true;
+    const source = this.activePath;
+    const options = this.cutoutExportOptions();
+    const output = quickCopy ? "copy" : options.output;
     const token = ++this.cutoutExportToken;
     const loadToken = this.loadToken;
-    this.cutoutFrameGuideShown = false;
-    this.cutoutFrameGuide.setVisible(false);
+    const current = () => token === this.cutoutExportToken && loadToken === this.loadToken && this.phase === "ready";
+    this.cutoutExporting = true;
     this.paintCutoutModeUi();
-    this.showToast(this.ui.cutout_exporting);
+    let hideProgress = this.showToast(this.ui.cutout_exporting, undefined, true);
     try {
-      await flushUi();
-      if (token !== this.cutoutExportToken || loadToken !== this.loadToken || !this.cutoutMode) return;
-      const bytes = await this.viewport.exportCutout(
-        this.sceneOptions.get(),
-        this.cutoutExportOptions(),
-      );
-      if (token !== this.cutoutExportToken || loadToken !== this.loadToken || !this.cutoutMode) return;
+      if (batch) {
+        const frames = await this.viewport.exportFourViews(this.sceneOptions.get(), options, async (index) => {
+          if (!current()) return false;
+          hideProgress = this.showToast(this.ui.cutout_batch_progress.replace("{n}", String(index + 1)), undefined, true);
+          await flushUi();
+          return current();
+        });
+        if (!current()) return;
+        hideProgress = this.showToast(this.ui.cutout_batch_save, undefined, true);
+        const saved = await saveCutoutBatch(source, frames);
+        if (current() && saved) this.showToast(this.ui.cutout_saved.replace("{path}", saved), "success");
+        return;
+      }
+      const render = async () => {
+        await flushUi();
+        if (!current()) throw new Error("cancelled");
+        const bytes = await this.viewport.exportCutout(this.sceneOptions.get(), options);
+        if (!current()) throw new Error("cancelled");
+        return bytes;
+      };
+      const rendering = render();
+      const copying = output === "copy" || output === "both"
+        ? copyPngToClipboard(rendering).then(() => true, () => false)
+        : null;
+      const bytes = await rendering;
+      const copied = await copying;
+      if (!current()) return;
+      if (copied) this.showToast(this.ui.cutout_copied, "success");
+      if (output === "copy" && copied) return;
+      if (output === "save" || output === "both") {
+        try {
+          const saved = await saveCutoutDialog(source, bytes);
+          if (!current()) return;
+          if (saved) this.showToast(this.ui.cutout_saved.replace("{path}", saved), "success");
+          if (copied !== false) return;
+        } catch (error) {
+          if (!current()) return;
+          this.showToast(localizeBackendLoadError(String(error), this.ui) ?? this.ui.cutout_failed, "error");
+        }
+      }
+      // Preserve rendered bytes for a manual retry after a denied clipboard or failed save.
+      if (copied === false) this.showToast(this.ui.cutout_copy_failed, "error");
       revokePngObjectUrl(this.cutoutPreviewUrl);
       this.cutoutPendingBytes = bytes;
       this.cutoutPreviewUrl = pngObjectUrl(bytes);
       this.cutoutPreviewOpen = true;
+      if (this.cinemaMode) this.setCinemaChromeIdle(false);
       this.paintCutoutModals();
     } catch (err) {
-      if (token === this.cutoutExportToken && loadToken === this.loadToken) {
-        this.handleCutoutExportError(err);
-      }
+      if (current()) this.handleCutoutExportError(err);
     } finally {
+      hideProgress();
       this.cutoutExporting = false;
       this.paintCutoutModeUi();
     }
@@ -1737,8 +1920,23 @@ export class App {
     }
   }
 
-  private async exportActiveModel(format: ModelExportFormat = "glb"): Promise<void> {
-    if (this.modelExporting) return;
+  private openMeshExport(format: "obj" | "stl"): void {
+    if (this.modelExporting || this.meshExportDialog.open) return;
+    if (this.phase !== "ready" || !this.activePath) {
+      this.showToast(this.ui.cutout_no_model);
+      return;
+    }
+    const source = { path: this.activePath, token: this.loadToken };
+    this.pendingMeshSource = source;
+    this.meshExportDialog.show(format, (scale) => {
+      this.pendingMeshSource = null;
+      if (this.phase !== "ready" || this.activePath !== source.path || this.loadToken !== source.token) return;
+      if (scale !== null) void this.exportActiveModel(format, format === "stl" ? scale : undefined);
+    });
+  }
+
+  private async exportActiveModel(format: ModelExportFormat = "glb", stlScale?: number): Promise<void> {
+    if (this.modelExporting || this.meshExportDialog.open) return;
     if (this.phase !== "ready" || !this.activePath) {
       this.showToast(this.ui.cutout_no_model);
       return;
@@ -1746,9 +1944,9 @@ export class App {
     const sourcePath = this.activePath;
     const stem = sourcePath.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") || "model";
     this.modelExporting = true;
-    this.showToast(this.ui.export_model_exporting);
+    const progress = this.showToast(this.ui.export_model_exporting, undefined, true);
     try {
-      const saved = await exportModelDialog(`${stem}.${format}`, sourcePath, format);
+      const saved = await exportModelDialog(`${stem}.${format}`, sourcePath, format, stlScale);
       if (!saved) return;
       this.showToast(this.ui.export_model_saved.replace("{path}", saved), "success");
     } catch (err) {
@@ -1756,19 +1954,23 @@ export class App {
       this.showToast(localizeBackendLoadError(raw, this.ui) ?? this.ui.export_model_failed, "error");
     } finally {
       this.modelExporting = false;
+      progress?.();
     }
   }
 
   private async saveCutoutWithDialog(): Promise<void> {
-    if (!this.cutoutPendingBytes) return;
-    const filename = ensurePngFilename(this.cutoutDefaultFilename());
+    if (!this.cutoutPendingBytes || !this.activePath) return;
+    const token = this.cutoutExportToken;
     try {
-      const saved = await saveCutoutDialog(filename, this.cutoutPendingBytes);
+      const saved = await saveCutoutDialog(this.activePath, this.cutoutPendingBytes);
+      if (token !== this.cutoutExportToken) return;
       if (!saved) return;
       this.showToast(this.ui.cutout_saved.replace("{path}", saved), "success");
       this.closeCutoutFlow();
-    } catch {
-      this.showToast(this.ui.cutout_failed, "error");
+    } catch (error) {
+      if (token === this.cutoutExportToken) {
+        this.showToast(localizeBackendLoadError(String(error), this.ui) ?? this.ui.cutout_failed, "error");
+      }
     }
   }
 
@@ -1833,9 +2035,21 @@ export class App {
   }
 
   private syncFramingInsets(): void {
-    this.viewport.setFramingInsets(
-      measureViewportInsets(this.els.viewportHost, this.shell, this.viewportFramingContext()),
-    );
+    const context = this.viewportFramingContext();
+    const insets = measureViewportInsets(this.els.viewportHost, this.shell, context);
+    // Use the panels' final layout boxes, independent of their entrance animation.
+    let left = 12;
+    let right = this.shell.clientWidth - 12;
+    if (!context.cinemaMode && context.hasLibrary && !context.explorerCollapsed) {
+      left = Math.max(left, this.els.explorerDrawer.offsetLeft + this.els.explorerDrawer.offsetWidth + 12);
+    }
+    if (!context.cinemaMode && context.showInspector && !context.inspectorCollapsed) {
+      right = Math.min(right, this.els.inspector.offsetLeft - 12);
+    }
+    if (context.cinemaMode) right = this.els.cinemaControls.offsetLeft - 12;
+    this.animationPanel.element.style.left = `${(left + right) / 2}px`;
+    this.animationPanel.element.style.width = `${Math.min(360, Math.max(180, right - left))}px`;
+    this.viewport.setFramingInsets(insets);
   }
 
   private scheduleFramingInsets(): void {
@@ -1859,7 +2073,7 @@ export class App {
   }
 
   private scheduleCinemaChromeHide(): void {
-    if (!this.cinemaMode) return;
+    if (!this.cinemaMode || this.cutoutMode || this.cutoutPreviewOpen) return;
     if (this.cinemaChromeTimer) clearTimeout(this.cinemaChromeTimer);
     this.cinemaChromeTimer = setTimeout(() => {
       this.cinemaChromeTimer = null;
@@ -1875,7 +2089,7 @@ export class App {
   }
 
   private setCinemaChromeIdle(idle: boolean): void {
-    const on = idle && this.cinemaMode;
+    const on = idle && this.cinemaMode && !this.cutoutMode && !this.cutoutPreviewOpen;
     this.els.cinemaControls.classList.toggle("is-chrome-idle", on);
     this.shell.classList.toggle("is-cinema-chrome-idle", on);
     document.documentElement.classList.toggle("is-cinema-cursor-hidden", on);
@@ -1885,7 +2099,7 @@ export class App {
   private bindCinemaIdleResume(): void {
     const surface = this.els.viewportMain;
     surface.addEventListener("pointerdown", () => {
-      if (!this.cinemaMode || this.cinemaRotatePaused) return;
+      if (!this.cinemaMode || this.cutoutMode || this.cinemaRotatePaused) return;
       this.clearCinemaIdleTimer();
       this.setCinemaChromeIdle(false);
       this.scheduleCinemaChromeHide();
@@ -1893,13 +2107,13 @@ export class App {
       this.paintCinemaControls();
     });
     surface.addEventListener("pointerup", () => {
-      if (!this.cinemaMode || this.cinemaRotatePaused) return;
+      if (!this.cinemaMode || this.cutoutMode || this.cinemaRotatePaused) return;
       this.scheduleCinemaIdleResume();
     });
     surface.addEventListener(
       "wheel",
       () => {
-        if (!this.cinemaMode || this.cinemaRotatePaused) return;
+        if (!this.cinemaMode || this.cutoutMode || this.cinemaRotatePaused) return;
         this.setCinemaChromeIdle(false);
         this.scheduleCinemaChromeHide();
         this.viewport.setAutoRotate(false);
@@ -1911,11 +2125,11 @@ export class App {
   }
 
   private scheduleCinemaIdleResume(): void {
-    if (!this.cinemaMode || this.cinemaRotatePaused) return;
+    if (!this.cinemaMode || this.cutoutMode || this.cinemaRotatePaused) return;
     if (this.cinemaIdleTimer) clearTimeout(this.cinemaIdleTimer);
     this.cinemaIdleTimer = setTimeout(() => {
       this.cinemaIdleTimer = null;
-      if (!this.cinemaMode || this.cinemaRotatePaused || this.phase !== "ready") return;
+      if (!this.cinemaMode || this.cutoutMode || this.cinemaRotatePaused || this.phase !== "ready") return;
       this.resetView();
       this.viewport.setAutoRotate(true);
       this.paintCinemaControls();
@@ -1932,7 +2146,7 @@ export class App {
   private setCinemaMode(on: boolean): void {
     if (on && this.phase !== "ready") return;
     if (on === this.cinemaMode) return;
-    if (on) this.setCutoutMode(false);
+    this.setCutoutMode(false);
     this.cinemaMode = on;
     if (on) {
       this.cinemaRotatePaused = false;
@@ -1954,7 +2168,7 @@ export class App {
   }
 
   private toggleCinemaRotatePause(): void {
-    if (!this.cinemaMode) return;
+    if (!this.cinemaMode || this.cutoutMode) return;
     if (this.viewport.isAutoRotateActive()) {
       this.cinemaRotatePaused = true;
       this.clearCinemaIdleTimer();
@@ -2028,53 +2242,53 @@ export class App {
     );
     (this.els.toggleLibrary as HTMLButtonElement).disabled = !showLibraryToggle;
     this.els.toggleLibrary.setAttribute("aria-hidden", showLibraryToggle ? "false" : "true");
+    this.els.toggleLibrary.setAttribute("aria-expanded", String(!this.explorerCollapsed));
     const libraryIcon = this.els.toggleLibrary.querySelector(".material-symbols-outlined");
     if (libraryIcon) {
       libraryIcon.textContent = this.explorerCollapsed ? "chevron_right" : "side_navigation";
     }
   }
 
-  private async pickFile(): Promise<void> {
+  private async pickModelOrFolder(mode: "any" | "folder" = "any"): Promise<void> {
     if (this.dialogOpen) return;
     this.dismissExplorerPopovers();
     this.dialogOpen = true;
+    let path: string | null;
+    let kind: PathKind;
     try {
-      const path = await openModelDialog();
-      if (path) await this.openPath(path, { addToList: true });
+      path = await (mode === "folder" ? openFolderDialog() : openModelDialog());
+      if (!path) return;
+      const request = this.openRequestToken;
+      const generation = this.libraryGeneration;
+      kind = mode === "folder" ? "directory" : await pathKind(path);
+      if (request !== this.openRequestToken || generation !== this.libraryGeneration) return;
+    } catch {
+      this.showToast(this.ui.error_path_unavailable, "error");
+      return;
     } finally {
       this.dialogOpen = false;
     }
-  }
-
-  private async pickFolder(): Promise<void> {
-    if (this.dialogOpen) return;
-    this.dismissExplorerPopovers();
-    this.dialogOpen = true;
-    try {
-      const dir = await openFolderDialog();
-      if (dir) await this.loadFolder(dir);
-    } finally {
-      this.dialogOpen = false;
-    }
+    if (kind === "directory") await this.loadFolder(path);
+    else if (kind === "file") await this.openPath(path, { addToList: true });
+    else this.showToast(this.ui.error_path_unavailable, "error");
   }
 
   private async loadFolder(dir: string): Promise<void> {
+    const generation = this.libraryGeneration;
+    const opening = this.openRequestToken;
     try {
       const items = await listModelsInFolder(dir);
+      if (generation !== this.libraryGeneration) return;
       if (items.length === 0) {
-        if (this.models.length === 0) {
+        if (this.models.length === 0 && !this.activePath) {
           this.phase = "error";
           this.status = this.ui.error_folder_empty;
           this.paint();
-        }
+        } else this.showToast(this.ui.error_folder_empty);
         return;
       }
-      this.folderPath = dir;
-      try {
-        this.registerLibraryRoot(await normalizeModelPath(dir));
-      } catch {
-        this.registerLibraryRoot(dir);
-      }
+      const root = await normalizeModelPath(dir).catch(() => dir);
+      if (generation !== this.libraryGeneration) return;
       const pathsBefore = new Set(this.models.map((m) => m.path));
       const previousActive = this.activePath;
       let skipped = 0;
@@ -2082,9 +2296,14 @@ export class App {
         if (!this.tryUpsertModel(entry)) skipped++;
       }
       if (skipped > 0) this.notifyLibraryLimit(skipped);
-      const firstNew = items.find(
-        (e) => !pathsBefore.has(e.path) && this.models.some((m) => m.path === e.path),
-      );
+      if (skipped === items.length) return;
+      this.folderPath = root;
+      this.registerLibraryRoot(root);
+      const firstNew = this.models.find((entry) => !pathsBefore.has(entry.path));
+      if (opening !== this.openRequestToken) {
+        this.paint();
+        return;
+      }
 
       if (
         previousActive &&
@@ -2098,15 +2317,21 @@ export class App {
         return;
       }
 
-      const toOpen = firstNew?.path ?? items[0]!.path;
-      if (this.activePath !== toOpen) {
+      const toOpen = firstNew?.path ?? items.find((item) => pathsBefore.has(item.path))?.path;
+      if (toOpen && this.activePath !== toOpen) {
         await this.openPath(toOpen);
       } else {
         this.paint();
       }
     } catch (err) {
+      if (generation !== this.libraryGeneration) return;
+      const message = err instanceof Error ? err.message : String(err);
+      if (this.activePath || this.models.length) {
+        this.showToast(message, "error");
+        return;
+      }
       this.phase = "error";
-      this.status = err instanceof Error ? err.message : String(err);
+      this.status = message;
       this.paint();
     }
   }
@@ -2119,107 +2344,75 @@ export class App {
   }
 
   private async refreshFolder(dir: string): Promise<void> {
-    if (this.libraryRefreshing) return;
-    this.libraryRefreshing = true;
-    this.libraryMenu.hide();
-    try {
-      const scanned = await listModelsInFolder(dir);
-      const removed = this.syncModelsUnderDir(dir, scanned);
-      await this.handleModelsRemovedFromLibrary(removed);
-      this.paint();
-    } catch (err) {
-      this.showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      this.libraryRefreshing = false;
-    }
+    await this.refreshLibrary([dir]);
   }
 
-  private async refreshLibrary(): Promise<void> {
+  private async refreshLibrary(roots = [...this.libraryRoots]): Promise<void> {
     if (this.libraryRefreshing) return;
-    if (this.libraryRoots.length === 0) {
+    if (roots.length === 0) {
       this.showToast(this.ui.refresh_library_unavailable);
       return;
     }
     this.libraryRefreshing = true;
+    const generation = this.libraryGeneration;
+    const previous = new Map(this.models.map((model) => [model.path, model]));
     this.libraryMenu.hide();
     try {
-      const allScanned: ModelListEntry[] = [];
-      const seen = new Set<string>();
-      for (const root of this.libraryRoots) {
+      const scanned = new Map<string, ModelListEntry>();
+      for (const root of roots) {
         const items = await listModelsInFolder(root);
-        for (const item of items) {
-          if (seen.has(item.path)) continue;
-          seen.add(item.path);
-          allScanned.push(item);
-        }
+        if (generation !== this.libraryGeneration) return;
+        for (const item of items) scanned.set(item.path, item);
       }
 
-      const scannedPaths = new Set(allScanned.map((s) => s.path));
-      const removed: string[] = [];
+      const removed = new Set<string>();
+      let nextIndex = 0;
+      let kept = 0;
       this.models = this.models.filter((m) => {
-        const underRoot = this.libraryRoots.some((r) => isPathUnderDir(m.path, r));
-        if (!underRoot) return true;
-        if (scannedPaths.has(m.path)) return true;
-        removed.push(m.path);
+        // Opening another model while a slow network folder is scanned must
+        // not remove that new entry using an older directory snapshot.
+        if (previous.get(m.path) !== m || scanned.has(m.path) ||
+            !roots.some((r) => isPathUnderDir(m.path, r))) {
+          kept++;
+          return true;
+        }
+        if (m.path === this.activePath) nextIndex = kept;
+        removed.add(m.path);
         this.summaryCache.delete(m.path);
         this.cameraByPath.delete(m.path);
         return false;
       });
 
       let skipped = 0;
-      for (const entry of allScanned) {
+      for (const entry of scanned.values()) {
         if (!this.tryUpsertModel(entry)) skipped++;
       }
       if (skipped > 0) this.notifyLibraryLimit(skipped);
-
-      await this.handleModelsRemovedFromLibrary(removed);
+      if (removed.size) this.recentModels = this.recentModels.filter((path) => !removed.has(path));
+      if (this.activePath && removed.has(this.activePath)) {
+        this.selectAfterRemoval(nextIndex);
+        return;
+      }
       this.paint();
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : String(err));
+      if (generation === this.libraryGeneration) this.showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       this.libraryRefreshing = false;
     }
   }
 
-  private syncModelsUnderDir(dir: string, scanned: ModelListEntry[]): string[] {
-    const scannedPaths = new Set(scanned.map((s) => s.path));
-    const removed: string[] = [];
-
-    this.models = this.models.filter((m) => {
-      if (!isPathUnderDir(m.path, dir)) return true;
-      if (scannedPaths.has(m.path)) return true;
-      removed.push(m.path);
-      this.summaryCache.delete(m.path);
-      this.cameraByPath.delete(m.path);
-      return false;
-    });
-
-    let skipped = 0;
-    for (const entry of scanned) {
-      if (!this.tryUpsertModel(entry)) skipped++;
-    }
-    if (skipped > 0) this.notifyLibraryLimit(skipped);
-
-    return removed;
-  }
-
-  private async handleModelsRemovedFromLibrary(removed: string[]): Promise<void> {
-    if (!this.activePath || !removed.includes(this.activePath)) return;
-
+  private selectAfterRemoval(index: number): void {
     if (this.models.length === 0) {
       this.unloadScene();
       return;
     }
 
-    const index = this.models.findIndex((m) => m.path === this.activePath);
-    this.cancelModelPreparation();
-    this.loadToken++;
     this.activePath = null;
     this.summary = null;
     this.viewport.clear();
 
-    const next = this.models[Math.min(Math.max(index, 0), this.models.length - 1)]!;
-    await this.openPath(next.path);
+    const next = this.models[Math.min(index, this.models.length - 1)]!;
+    void this.openPath(next.path);
   }
 
   private toggleFolderCollapsed(folderKey: string): void {
@@ -2280,7 +2473,7 @@ export class App {
     this.paint();
   }
 
-  private showToast(message: string, tone: "default" | "success" | "error" = "default"): void {
+  private showToast(message: string, tone: "default" | "success" | "error" = "default", persistent = false): () => void {
     const el = this.els.toast;
     const icon = tone === "success" ? "check_circle" : tone === "error" ? "error_outline" : "info";
     el.classList.remove("is-success", "is-error");
@@ -2290,10 +2483,13 @@ export class App {
     this.els.toastText.textContent = message;
     el.classList.add("is-visible");
     if (this.toastTimer) clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => {
+    this.toastTimer = null;
+    const hide = () => {
       el.classList.remove("is-visible");
       this.toastTimer = null;
-    }, 4500);
+    };
+    if (!persistent) this.toastTimer = setTimeout(hide, 4500);
+    return () => { if (this.els.toastText.textContent === message && !this.toastTimer) hide(); };
   }
 
   private modelFileSizeForPath(path: string): number {
@@ -2320,8 +2516,8 @@ export class App {
     this.clearUpdateStatusTimer();
     this.updateStatusTimer = setTimeout(() => {
       this.updateStatusTimer = null;
-      if (this.updateState === "checking") return;
-      if (this.updateBannerVisible || this.updateDownloadState === "downloading") return;
+      if (this.updateState === "checking" || this.updateDownloadState === "downloading") return;
+      if (this.updateBannerVisible) return;
       this.updateState = "idle";
       this.updateResult = null;
       this.cachedLatestVersion = null;
@@ -2454,7 +2650,8 @@ export class App {
       this.paintUpdateBanner();
       return;
     }
-    const dismissed = localStorage.getItem(DISMISSED_UPDATE_KEY);
+    let dismissed: string | null = null;
+    try { dismissed = localStorage.getItem(DISMISSED_UPDATE_KEY); } catch { /* Session only. */ }
     this.updateBannerVisible = dismissed !== version;
     this.paintUpdateBanner();
   }
@@ -2488,7 +2685,7 @@ export class App {
 
   private dismissUpdateBanner(): void {
     const version = this.latestUpdateVersion();
-    if (version) localStorage.setItem(DISMISSED_UPDATE_KEY, version);
+    try { if (version) localStorage.setItem(DISMISSED_UPDATE_KEY, version); } catch { /* Session only. */ }
     this.updateBannerVisible = false;
     this.paintUpdateBanner();
   }
@@ -2549,7 +2746,7 @@ export class App {
   ): Promise<void> {
     const silent = options.silent ?? false;
     const fromStartup = options.fromStartup ?? false;
-    if (this.updateState === "checking") return;
+    if (this.updateState === "checking" || this.updateDownloadState === "downloading") return;
     this.clearUpdateStatusTimer();
     this.updateState = "checking";
     this.paintAboutSection();
@@ -2567,7 +2764,10 @@ export class App {
             : this.ui.update_up_to_date,
         );
       }
-      if (result.update_available) {
+      if (!result.update_available) {
+        this.pendingStartupUpdateBanner = this.updateBannerVisible = false;
+        this.paintUpdateBanner();
+      } else {
         if (fromStartup) this.maybeShowStartupUpdateBanner();
         else this.showUpdateBannerIfNeeded();
       }
@@ -2616,10 +2816,6 @@ export class App {
     return this.openExternal(repo ? `${repo}/blob/main/LICENSE` : null);
   }
 
-  private modelListKey(): string {
-    return libraryTreeListKey(this.models, this.libraryRoots);
-  }
-
   private modelEntryFromPath(path: string): ModelListEntry | null {
     const ext = modelExtension(path);
     if (!isModelPath(path)) return null;
@@ -2633,58 +2829,87 @@ export class App {
     };
   }
 
-  private async handleExternalOpen(path: string): Promise<void> {
-    try {
-      path = await normalizeModelPath(path);
-    } catch {
-      /* keep original */
+  /** Finder selections and drops share the same ordering, deduplication
+   * and cancellation rules. Only the first accepted model needs decoding. */
+  private async openDroppedPaths(paths: string[]): Promise<void> {
+    const generation = this.libraryGeneration;
+    const request = ++this.openRequestToken;
+    const current = () => generation === this.libraryGeneration && request === this.openRequestToken;
+    const entries = new Map<string, ModelListEntry>();
+    const roots = new Set<string>();
+    let problem = this.ui.error_unknown_file_type;
+    for (const input of new Set(paths)) {
+      if (!current()) return;
+      try {
+        const path = await normalizeModelPath(input);
+        if (!current()) return;
+        const kind = await pathKind(path);
+        if (!current()) return;
+        if (kind === "directory") {
+          const items = await listModelsInFolder(path);
+          if (!current()) return;
+          if (items.length) roots.add(path);
+          else problem = this.ui.error_folder_empty;
+          for (const item of items) entries.set(item.path, item);
+        } else if (kind === "file") {
+          const entry = this.modelEntryFromPath(path);
+          if (entry) {
+            if (!entries.has(path)) entries.set(path, entry);
+          } else problem = unsupportedModelMessage(modelExtension(path), this.ui);
+        } else problem = this.ui.error_path_unavailable;
+      } catch (error) {
+        problem = error instanceof Error ? error.message : String(error);
+      }
     }
-
-    const kind = await pathKind(path);
-    if (kind === "directory") {
-      await this.loadFolder(path);
+    if (!current()) return;
+    if (!entries.size) {
+      this.showToast(problem, "error");
       return;
     }
-    if (kind === "missing") {
-      this.cancelModelPreparation();
-      this.loadToken++;
-      this.phase = "error";
-      this.status = this.ui.error_unknown_file_type;
-      this.summary = null;
-      this.activePath = null;
-      this.viewport.clear();
-      this.paint();
-      return;
+    this.dismissExplorerPopovers();
+    let first: string | undefined;
+    let skipped = 0;
+    for (const entry of entries.values()) {
+      if (this.tryUpsertModel(entry)) first ??= entry.path;
+      else skipped++;
     }
-
-    await this.openPath(path, { addToList: true });
+    if (skipped) this.notifyLibraryLimit(skipped);
+    if (!first) return;
+    for (const root of roots) {
+      if (this.models.some((entry) => isPathUnderDir(entry.path, root))) this.registerLibraryRoot(root);
+    }
+    this.librarySearch.value = "";
+    this.recentOnly = false;
+    this.paintSidebar();
+    await this.openPath(first);
   }
 
   private async openPath(path: string, opts?: { addToList?: boolean }): Promise<void> {
     const opening = ++this.openRequestToken;
-    try {
-      path = await normalizeModelPath(path);
-    } catch {
-      /* keep original */
+    if (opts?.addToList) {
+      try {
+        path = await normalizeModelPath(path);
+      } catch {
+        /* keep original */
+      }
+      if (opening !== this.openRequestToken) return;
+    } else if (!this.models.some((entry) => entry.path === path)) {
+      // A row can disappear during its removal animation or a folder refresh.
+      return;
     }
-    if (opening !== this.openRequestToken) return;
 
     const ext = modelExtension(path);
     if (!isModelPath(path)) {
-      this.cancelModelPreparation();
-      this.loadToken++;
-      this.phase = "error";
-      this.status = unsupportedModelMessage(ext, this.ui);
-      this.summary = null;
-      this.activePath = null;
-      this.viewport.clear();
-      this.paint();
+      this.showToast(unsupportedModelMessage(ext, this.ui), "error");
       return;
     }
 
     if (opts?.addToList) {
       const entry = this.modelEntryFromPath(path);
-      if (entry && !this.tryUpsertModel(entry)) this.notifyLibraryLimit(1);
+      if (entry && !this.tryUpsertModel(entry)) {
+        this.notifyLibraryLimit(1);
+        return;
+      }
     }
 
     if (this.activePath === path && this.phase === "ready" && this.refinementState !== "stopped" && this.refinementState !== "failed") {
@@ -2700,9 +2925,7 @@ export class App {
     const token = ++this.loadToken;
     const accessRequestId = crypto.randomUUID();
     this.activeLoadRequest = accessRequestId;
-    this.preparedLevel = null;
-    this.refinementNext = null;
-    this.refinementState = "idle";
+    this.summaryCache.delete(path);
     this.loadFailure = null;
     this.inspectorHiddenAfterError = false;
     this.activePath = path;
@@ -2716,13 +2939,12 @@ export class App {
     this.paint();
 
     await flushUi();
+    if (token !== this.loadToken) return;
 
     let viewerPath: string | null = null;
-    let summaryPromise: Promise<SceneSummary> | null = null;
     let prepared: PreparedViewerModel | null = null;
     try {
-      // Referenced resources and their sandbox access may have changed since
-      // the last load. Keep cached summaries for display, not as load results.
+      // Refresh the size before preparation, even when the inspector is delayed.
       let fileSize = 0;
       try {
         fileSize = await modelFileSize(path);
@@ -2730,6 +2952,8 @@ export class App {
         fileSize = this.modelFileSizeForPath(path);
       }
       if (token !== this.loadToken) return;
+      const entry = this.models.find((model) => model.path === path);
+      if (entry && fileSize > 0) entry.file_size = fileSize;
       this.loadingExpectsPreview = fileSize >= PREVIEW_OPTIMIZE_BYTES;
 
       this.loadingStage = !this.loadingExpectsPreview ? "parse" : "pack";
@@ -2747,7 +2971,7 @@ export class App {
       if (token !== this.loadToken) return;
       viewerPath = prepared.path;
 
-      summaryPromise = loadModel(path, accessRequestId).then((summary) => {
+      const summaryPromise = loadModel(path, accessRequestId, true).then((summary) => {
         if (token !== this.loadToken) return summary;
         this.summaryCache.set(path, summary);
         this.parseProgress = 100;
@@ -2756,6 +2980,11 @@ export class App {
         }
         if (this.phase === "ready") {
           this.summary = summary;
+          const listed = this.models.find((model) => model.path === path);
+          if (listed && listed.file_size !== summary.file_size) {
+            listed.file_size = summary.file_size;
+            this.paintSidebar();
+          }
           delete this.els.inspectorBody.dataset.contentKey;
           this.paintInspector();
         }
@@ -2768,9 +2997,6 @@ export class App {
       this.syncLoadingProgress();
 
       this.loadingStage = "render";
-      this.loadPercent = 85;
-      this.paintOverlay();
-
       const assetUrl = convertFileSrc(viewerPath, "asset");
       this.loadPercent = 92;
       this.paintOverlay();
@@ -2790,19 +3016,18 @@ export class App {
         return;
       }
 
+      // Finish the current panel before replacing its summary or changing phase.
+      this.loadPercent = 100;
+      this.paintOverlay();
       this.summary = this.summaryCache.get(path) ?? null;
-      const entry = this.modelEntryFromPath(path);
-      if (entry && this.summary) {
-        entry.file_size = this.summary.file_size;
-        this.tryUpsertModel(entry);
-      }
+      const listed = this.models.find((model) => model.path === path);
+      if (listed && this.summary) listed.file_size = this.summary.file_size;
+      this.recentModels = updateRecent(this.recentModels, path);
       this.saveInitialCameraForPath(path);
       this.phase = "ready";
       this.preparedLevel = prepared.level;
       this.refinementNext = prepared.next_level;
       this.syncSceneGuidesAfterModelReady();
-      this.loadPercent = 100;
-      this.paintOverlay();
       if (this.cinemaMode && !this.cinemaRotatePaused) {
         this.resetView();
         this.viewport.setAutoRotate(true);
@@ -2830,13 +3055,24 @@ export class App {
       );
       const largeHint = this.largeModelLoadHint(path);
       if (largeHint && !this.loadingExpectsPreview) this.showToast(largeHint, "error");
-      if (!this.summary) this.viewport.clear();
+      this.summary = null;
+      this.viewport.clear();
+      if (this.cinemaMode) {
+        this.setCinemaMode(false);
+        return;
+      }
     }
     this.paint();
   }
 
-  private cancelModelPreparation(): void {
-    this.openRequestToken++;
+  private cancelModelPreparation(keepPreview = false): void {
+    if (!keepPreview) {
+      this.openRequestToken++;
+      this.preparedLevel = null;
+      this.refinementNext = null;
+      this.refinementState = "idle";
+      this.refinementPercent = 0;
+    }
     const request = this.activeLoadRequest;
     this.activeLoadRequest = null;
     this.viewport.cancelRefinement();
@@ -2845,7 +3081,7 @@ export class App {
 
   private stopRefinement(): void {
     if (this.refinementState !== "preparing") return;
-    this.cancelModelPreparation();
+    this.cancelModelPreparation(true);
     this.refinementState = "stopped";
     this.paintRefinement();
   }
@@ -2855,6 +3091,7 @@ export class App {
     const percent = Math.max(0, Math.min(100, progress.percent));
     if (!Number.isFinite(percent)) return;
     if (kind === "pack" && this.phase === "ready" && this.refinementState === "preparing") {
+      if (this.refinementPercent === percent) return;
       this.refinementPercent = percent;
       this.paintRefinement();
     } else if (this.phase === "loading") {
@@ -2881,7 +3118,9 @@ export class App {
         if (!current() || !swapped) return;
         this.preparedLevel = prepared.level;
         this.refinementNext = prepared.next_level;
-        this.syncSceneGuidesAfterModelReady();
+        // The hidden viewer already received these options. Only changes made
+        // while its animation was settling need another material update.
+        this.syncSceneGuidesAfterModelReady(false);
         this.cutoutFrameGuide.scheduleUpdate(0);
         this.paintCutoutModeUi();
       }
@@ -2906,7 +3145,9 @@ export class App {
     const level = this.preparedLevel === "structure" ? this.ui.loading_structure_preview
       : this.preparedLevel === "preview" ? this.ui.model_preview_ready : this.ui.model_detail_ready;
     const pending = this.refinementNext === "preview" ? this.ui.loading_model_preview : this.ui.loading_model_details;
-    const status = this.refinementState === "preparing" ? pending
+    const progress = this.refinementPercent > 0 && this.refinementPercent < 100
+      ? ` ${Math.floor(this.refinementPercent)}%` : "";
+    const status = this.refinementState === "preparing" ? pending + progress
       : this.refinementState === "stopped" ? this.ui.model_preview_stopped
       : this.refinementState === "failed" ? this.ui.model_detail_failed : "";
     this.els.refinementLabel.textContent = [level, status].filter(Boolean).join(" · ");
@@ -2915,13 +3156,35 @@ export class App {
     this.els.refinementStop.style.display = this.refinementState === "preparing" ? "" : "none";
   }
 
+  private paintWireframeButton(): void {
+    const button = this.els.toolWireframe;
+    const limited = this.wireframeLimited();
+    const enabled = this.sceneOptions.get().wireframe && !limited;
+    button.classList.toggle("is-active", enabled);
+    button.setAttribute("aria-pressed", String(enabled));
+    button.toggleAttribute("disabled", limited);
+    button.title = limited ? this.ui.wireframe_limit : this.ui.scene_wireframe;
+  }
+
+  private get showWelcome(): boolean {
+    return this.phase === "empty" && this.models.length === 0;
+  }
+
   private paint(): void {
+    if (this.pendingMeshSource && (this.phase !== "ready" || this.activePath !== this.pendingMeshSource.path || this.loadToken !== this.pendingMeshSource.token)) {
+      this.meshExportDialog.close();
+      this.pendingMeshSource = null;
+    }
+    this.animationPanel.setReady(this.phase === "ready");
     this.paintRefinement();
     const interactive = this.phase === "ready";
-    const overlayVisible =
-      this.phase === "loading" ||
-      this.phase === "error" ||
-      (this.phase === "empty" && this.models.length === 0);
+    const welcome = this.showWelcome;
+    // Capture the visible prism before paintOverlay replaces the welcome content.
+    const prism = this.phase === "loading" && this.shell.classList.contains("is-welcome") &&
+      !this.settingsOpen && !this.reducedMotion.matches
+      ? this.els.overlay.querySelector(".empty-mark")?.getBoundingClientRect()
+      : null;
+    const overlayVisible = this.phase === "loading" || this.phase === "error" || welcome;
     const switching = this.phase === "loading" && this.summary !== null;
 
     this.els.settingsBackdrop.classList.toggle("hidden", !this.settingsOpen);
@@ -2944,6 +3207,8 @@ export class App {
     const modelPreview =
       this.phase === "ready" || (this.phase === "loading" && this.activePath !== null);
     this.shell.classList.toggle("is-model-preview", modelPreview);
+    this.shell.classList.remove("is-starting");
+    this.shell.classList.toggle("is-welcome", welcome);
     if (this.phase === "ready") {
       if (!this.sceneGuidesSyncedForReady) {
         this.applySceneOptions();
@@ -2953,11 +3218,12 @@ export class App {
       this.sceneGuidesSyncedForReady = false;
     }
     this.viewport.setPresentationMode(this.phase === "ready");
+    if (this.phase !== "ready" && this.cutoutPreviewOpen && !this.cutoutMode) this.closeCutoutFlow();
     if (this.phase !== "ready" && this.cutoutMode) this.setCutoutMode(false);
     else this.paintCutoutModeUi();
-    this.setGridParallaxDormant?.(modelPreview);
+    this.setGridParallaxDormant?.(!welcome || this.settingsOpen);
     this.els.overlay.classList.toggle("is-visible", overlayVisible);
-    this.els.overlay.classList.toggle("is-empty", this.phase === "empty");
+    this.els.overlay.classList.toggle("is-empty", welcome);
     this.els.overlay.classList.toggle("is-loading", this.phase === "loading");
     this.els.overlay.classList.toggle("is-switching", switching);
     this.els.overlay.classList.toggle("is-error", this.phase === "error");
@@ -2979,6 +3245,7 @@ export class App {
     this.axisWidget.setActive(this.phase === "ready");
     this.els.toolCinema.classList.toggle("is-active", this.cinemaMode);
     const sceneOpts = this.sceneOptions.get();
+    this.paintWireframeButton();
     this.els.toolPreviewGrid.classList.toggle("is-active", sceneOpts.previewGrid);
     this.els.toolSceneGuides.classList.toggle("is-active", sceneOpts.showGuides);
     const showInspectorTab =
@@ -2993,6 +3260,7 @@ export class App {
     this.paintSidebar();
     this.paintOverlay();
     this.paintInspector();
+    if (prism) dockPrism(this.els.brandMark, prism);
     this.scheduleFramingInsets();
     if (this.pendingStartupUpdateBanner && this.phase !== "loading") {
       this.pendingStartupUpdateBanner = false;
@@ -3106,7 +3374,7 @@ export class App {
     const index = this.models.findIndex((m) => m.path === path);
     if (index < 0) return;
 
-    const wasActive = this.activePath === path;
+    const generation = this.libraryGeneration;
     const row = this.findModelRow(path);
 
     this.sidebarItemAnimating = true;
@@ -3116,27 +3384,19 @@ export class App {
         row.remove();
       }
 
-      this.models.splice(index, 1);
+      const currentIndex = this.models.findIndex((m) => m.path === path);
+      if (currentIndex < 0 || generation !== this.libraryGeneration) return;
+      this.libraryGeneration++;
+      this.models.splice(currentIndex, 1);
+      this.recentModels = this.recentModels.filter((item) => item !== path);
       this.summaryCache.delete(path);
       this.cameraByPath.delete(path);
 
-      if (this.models.length === 0) {
-        this.unloadScene();
-        return;
-      }
-
-      if (!wasActive) {
+      if (this.activePath !== path && this.models.length) {
         this.paint();
         return;
       }
-
-      this.loadToken++;
-      this.activePath = null;
-      this.summary = null;
-      this.viewport.clear();
-
-      const next = this.models[Math.min(index, this.models.length - 1)]!;
-      void this.openPath(next.path);
+      this.selectAfterRemoval(currentIndex);
     } finally {
       this.sidebarItemAnimating = false;
     }
@@ -3158,7 +3418,16 @@ export class App {
   }
 
   private unloadScene(): void {
+    this.loadFailure = null;
+    this.recentModels = [];
+    this.recentOnly = false;
+    this.librarySearch.value = "";
+    this.libraryGeneration++;
     this.cancelModelPreparation();
+    this.cinemaMode = false;
+    this.clearCinemaChromeTimer();
+    this.setCinemaChromeIdle(false);
+    if (this.cutoutMode) this.setCutoutMode(false);
     this.loadToken++;
     this.activePath = null;
     this.summary = null;
@@ -3168,7 +3437,6 @@ export class App {
     this.explorerCollapsed = false;
     this.phase = "empty";
     this.status = "";
-    this.cinemaMode = false;
     this.cinemaRotatePaused = false;
     this.clearCinemaIdleTimer();
     this.viewport.setAutoRotate(false);
@@ -3178,7 +3446,12 @@ export class App {
 
   private paintSidebar(): void {
     const body = this.els.sidebarBody;
-    const listKey = this.modelListKey();
+    const query = this.librarySearch.value.trim();
+    const flat = !!query || this.recentOnly;
+    const models = filterLibrary(this.models, query, this.recentOnly ? this.recentModels : null);
+    this.els.libraryRecent.setAttribute("aria-pressed", String(this.recentOnly));
+    this.els.sidebarTitle.textContent = this.recentOnly ? this.ui.library_recent : this.ui.sidebar_models;
+    const listKey = [this.ui.locale, flat, !!query, libraryTreeListKey(models, this.libraryRoots)].join("\0");
     const prevCount = Number(body.dataset.modelCount ?? "0");
     const count = this.models.length;
 
@@ -3186,8 +3459,17 @@ export class App {
       const scrollTop = body.scrollTop;
       body.dataset.listKey = listKey;
       body.dataset.modelCount = String(count);
-      body.innerHTML = this.sidebarHtml(this.ui);
-      if (count > prevCount && prevCount > 0) {
+      body.innerHTML = renderLibraryTree({
+        models, flat,
+        emptyLabel: query ? this.ui.library_no_match : this.recentOnly ? this.ui.library_no_recent : undefined,
+        roots: this.libraryRoots,
+        activePath: this.activePath,
+        collapsedFolders: this.collapsedFolders,
+        ui: this.ui,
+      });
+      if (this.recentOnly) {
+        body.scrollTop = 0;
+      } else if (!flat && count > prevCount && prevCount > 0) {
         body.scrollTop = body.scrollHeight;
       } else {
         body.scrollTop = scrollTop;
@@ -3208,36 +3490,48 @@ export class App {
       folder.classList.toggle("contains-active", containsActive);
     }
 
-    this.paintModelCount();
+    this.paintModelCount(models.length);
   }
 
   private paintOverlay(): void {
-    if (this.phase === "ready") return;
+    // Keep a single Open button as the welcome overlay comes and goes.
+    const { openButton, toolbarSlot, overlay } = this.els;
+    const welcome = this.showWelcome;
+    if (!welcome && openButton.parentElement !== toolbarSlot) {
+      toolbarSlot.append(openButton);
+    }
+    if (this.phase === "ready" || (this.phase === "empty" && !welcome)) return;
     if (this.phase === "loading") {
       const kind = `loading:${this.summary ? "switch" : "full"}:${this.ui.locale}`;
-      if (this.els.overlay.dataset.overlayKind !== kind) {
-        this.els.overlay.dataset.overlayKind = kind;
-        this.els.overlay.innerHTML = this.overlayHtml(this.ui);
+      if (overlay.dataset.overlayKind !== kind) {
+        overlay.dataset.overlayKind = kind;
+        overlay.innerHTML = this.overlayHtml(this.ui);
       }
-      const fill = this.els.overlay.querySelector(".load-fill") as HTMLElement | null;
-      const label = this.els.overlay.querySelector(".load-text");
-      if (fill) fill.style.width = `${this.loadPercent}%`;
+      const fill = overlay.querySelector<HTMLElement>(".load-fill");
+      const label = overlay.querySelector(".load-text");
+      if (fill) fill.style.transform = `scaleX(${this.loadPercent / 100})`;
       if (label) label.textContent = this.loadingLabel();
       return;
     }
     const kind =
       this.phase === "empty"
         ? `empty:${this.ui.locale}`
-        : `${this.phase}:${this.ui.locale}`;
-    if (this.els.overlay.dataset.overlayKind !== kind) {
-      this.els.overlay.dataset.overlayKind = kind;
-      this.els.overlay.innerHTML = this.overlayHtml(this.ui);
+        : `${this.phase}:${this.ui.locale}:${this.status}`;
+    if (overlay.dataset.overlayKind !== kind) {
+      overlay.dataset.overlayKind = kind;
+      overlay.innerHTML = this.overlayHtml(this.ui);
+    }
+    if (welcome) {
+      const slot = overlay.querySelector(".welcome-actions")!;
+      if (openButton.parentElement !== slot) slot.append(openButton);
     }
   }
 
   private syncLoadingProgress(): void {
     if (this.phase !== "loading" || this.loadingStage === "render") return;
 
+    // Parse and pack events can overlap or arrive out of order.
+    const previous = this.loadPercent;
     const parseDone = this.parseProgress >= 100;
     const optimizing = this.loadingExpectsPreview || this.packProgress > 0;
     if (!parseDone && !optimizing) {
@@ -3254,6 +3548,7 @@ export class App {
         parseDone ? 10 + Math.floor(packPct * 0.8) : 5 + Math.floor(packPct * 0.75),
       );
     }
+    this.loadPercent = Math.max(previous, this.loadPercent);
     this.paintOverlay();
   }
 
@@ -3269,38 +3564,32 @@ export class App {
     return `${stage} · ${this.loadPercent}%`;
   }
 
-  private sidebarHtml(ui: UiBundle): string {
-    return renderLibraryTree({
-      models: this.models,
-      roots: this.libraryRoots,
-      activePath: this.activePath,
-      collapsedFolders: this.collapsedFolders,
-      ui,
-    });
-  }
-
   private overlayHtml(ui: UiBundle): string {
     if (this.phase === "loading") {
       const compact = this.summary !== null;
       return `
         <div class="load-panel ${compact ? "is-compact" : ""}" aria-busy="true" aria-label="${escapeAttr(ui.loading)}">
-          <div class="load-bar"><div class="load-fill" style="width:${this.loadPercent}%"></div></div>
+          <div class="load-bar"><div class="load-fill"></div></div>
           <p class="load-text">${escapeHtml(this.loadingLabel())}</p>
         </div>`;
     }
     if (this.phase === "empty") {
       return `
         <div class="empty-hero">
-          <div class="empty-glow" aria-hidden="true"></div>
-          <img class="empty-mark" src="/logo.png" width="64" height="64" alt="" />
-          <p class="empty-brand">${escapeHtml(ui.app_name)}</p>
-          <p class="empty-quote">${escapeHtml(ui.empty_title)}</p>
+          <div class="empty-prism" aria-hidden="true">
+            <img class="empty-mark" src="/prism.png" width="224" height="224" alt="" />
+            <div class="prism-light"></div>
+          </div>
+          <h1 class="empty-brand" aria-label="${escapeAttr(ui.app_name)}">Trivor</h1>
+          <p class="empty-hint">${escapeHtml(ui.empty_title)}</p>
+          <div class="welcome-actions"></div>
+          <p class="empty-formats">${MODEL_FORMATS.join(" · ")}</p>
         </div>`;
     }
     if (this.phase === "error") {
       return `
         <div class="error-panel">
-          <div class="error-icon" aria-hidden="true">!</div>
+          <div class="error-icon" aria-hidden="true"><span class="material-symbols-outlined">error_outline</span></div>
           <h3 class="error-title">${escapeHtml(ui.error_title)}</h3>
           <p class="error-message">${escapeHtml(this.status)}</p>
           <button type="button" class="error-dismiss" data-action="dismiss-error">${escapeHtml(ui.error_dismiss)}</button>
@@ -3312,14 +3601,17 @@ export class App {
   private inspectorHtml(ui: UiBundle, s: SceneSummary): string {
     const fmt = formatModelFormat(s.format, ui);
     const meta = [formatBytes(s.file_size, ui), fmt].join(" · ");
-    const converted = s.format === "obj" || s.format === "stl"
-      ? `<p class="detail-empty">${escapeHtml(ui.model_import_notice.replace("{format}", fmt))}</p>`
+    const notice = ["ply", "fbx", "dae"].includes(s.format)
+      ? ui.static_import_notice
+      : s.format === "obj" || s.format === "stl" ? ui.model_import_notice : "";
+    const converted = notice
+      ? `<p class="detail-empty">${escapeHtml(notice.replace("{format}", fmt))}</p>`
       : "";
 
     const kv = (key: string, val: string) => `
       <div class="kv-row">
         <span class="kv-key">${escapeHtml(key)}</span>
-        <span class="kv-val">${escapeHtml(val)}</span>
+        <span class="kv-val" title="${escapeAttr(val)}">${escapeHtml(val)}</span>
       </div>`;
 
     const stats = [
@@ -3370,12 +3662,14 @@ function dimensionRows(ui: UiBundle, s: SceneSummary): string {
     { key: ui.metric_axis_d, val: s.bounds_d },
   ];
 
+  const longest = Math.max(...rows.map((row) => row.val), Number.EPSILON);
   return rows
     .map(
       (r) => `
       <div class="kv-row">
         <span class="kv-key">${escapeHtml(r.key)}</span>
-        <span class="kv-val">${escapeHtml(formatDimension(r.val, s.format === "obj" || s.format === "stl" ? ui.unit_source : ui.unit_meter))}</span>
+        <span class="dimension-track" aria-hidden="true"><i style="width:${(r.val / longest) * 100}%"></i></span>
+        <span class="kv-val">${escapeHtml(formatDimension(r.val, ["obj", "stl", "ply", "fbx"].includes(s.format) ? ui.unit_source : ui.unit_meter))}</span>
       </div>`,
     )
     .join("");
@@ -3396,42 +3690,52 @@ function escapeAttr(text: string): string {
 const SHELL_HTML = `
   <div class="titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
 
-  <div class="viewport-bg" aria-hidden="true">
-    <div class="perspective-scene">
-      <div class="perspective-grid perspective-grid--far"></div>
-      <div class="perspective-grid perspective-grid--near"></div>
+  <div class="library-drop" aria-hidden="true">
+    <div class="glass-capsule">
+      <span class="material-symbols-outlined">drive_folder_upload</span>
+      <span data-bind="drop-hint"></span>
     </div>
-    <div class="perspective-glow"></div>
+  </div>
+  <div class="viewport-bg" aria-hidden="true">
+    <div class="welcome-sky">
+      <div class="perspective-scene">
+        <div class="perspective-grid perspective-grid--far"></div>
+        <div class="perspective-grid perspective-grid--near"></div>
+      </div>
+      <div class="perspective-glow"></div>
+    </div>
   </div>
 
   <main class="viewport">
     <div class="viewport-host" tabindex="0"></div>
     <div class="overlay" data-bind="overlay"></div>
     <div class="axis-widget" data-bind="axis-widget" aria-hidden="true"></div>
-    <div class="glass-capsule hidden" data-bind="model-refinement" style="position:absolute;top:72px;left:50%;transform:translateX(-50%);z-index:8;max-width:60%;padding:8px 12px;display:none;align-items:center;gap:12px;font-size:12px;pointer-events:auto">
+    <div class="glass-capsule refinement-bar hidden" data-bind="model-refinement">
       <span data-bind="model-refinement-label" role="status" aria-live="polite"></span>
-      <button type="button" class="error-dismiss" data-action="stop-refinement" style="margin:0;white-space:nowrap"></button>
+      <button type="button" class="error-dismiss" data-action="stop-refinement"></button>
     </div>
   </main>
 
-  <aside class="explorer-rail glass-capsule">
-    <div class="rail-actions">
-      <button type="button" class="rail-primary-btn" data-action="sidebar-open-file" aria-label="">
-        <span class="material-symbols-outlined">add</span>
+  <header class="workspace-bar">
+    <div class="library-slot">
+      <button type="button" class="bar-btn glass" data-action="toggle-library" aria-label="">
+        <span class="material-symbols-outlined" aria-hidden="true">side_navigation</span>
       </button>
-      <button type="button" class="rail-icon-btn" data-action="sidebar-open-folder" aria-label="">
-        <span class="material-symbols-outlined">folder_open</span>
-      </button>
-      <div class="rail-library-slot">
-        <button type="button" class="rail-icon-btn rail-library-toggle" data-action="toggle-library" aria-label="">
-          <span class="material-symbols-outlined">side_navigation</span>
-        </button>
-      </div>
     </div>
-    <button type="button" class="rail-icon-btn rail-settings" data-action="settings" aria-label="">
-      <span class="material-symbols-outlined">settings</span>
+    <div class="toolbar-slot">
+      <button type="button" class="open-btn glass" data-action="open">
+        <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 18V6a2 2 0 0 1 2-2h4l2.5 2.5H18a2 2 0 0 1 2 2V10"/>
+          <path class="folder-lid" d="M3 18l1.7-6.5A2 2 0 0 1 6.6 10h13.6a1.5 1.5 0 0 1 1.45 1.9l-1.8 6.6a2 2 0 0 1-1.93 1.5H5a2 2 0 0 1-2-2Z"/>
+        </svg>
+        <span></span><kbd aria-hidden="true"></kbd>
+      </button>
+    </div>
+    <div class="workspace-brand" aria-hidden="true"><img src="/prism.png" alt="" /><span>Trivor</span></div>
+    <button type="button" class="bar-btn glass" data-action="settings" aria-label="">
+      <span class="material-symbols-outlined" aria-hidden="true">settings</span>
     </button>
-  </aside>
+  </header>
 
   <aside class="explorer-drawer glass-capsule" data-bind="explorer-drawer">
     <div class="explorer-drawer-head">
@@ -3462,6 +3766,15 @@ const SHELL_HTML = `
         </button>
       </div>
     </div>
+    <div class="library-filters">
+      <label class="library-search">
+        <span class="material-symbols-outlined" aria-hidden="true">search</span>
+        <input type="search" data-bind="library-search" autocomplete="off" spellcheck="false" maxlength="200">
+      </label>
+      <button type="button" class="panel-toggle" data-action="library-recent" aria-pressed="false">
+        <span class="material-symbols-outlined" aria-hidden="true">history</span>
+      </button>
+    </div>
     <div class="explorer-drawer-body scroll-subtle" data-bind="sidebar"></div>
   </aside>
 
@@ -3482,6 +3795,9 @@ const SHELL_HTML = `
     <div class="dock-group">
       <button type="button" class="dock-btn" data-action="toggle-preview-grid" aria-label="">
         <span class="material-symbols-outlined">grid_on</span>
+      </button>
+      <button type="button" class="dock-btn" data-action="toggle-wireframe" aria-pressed="false">
+        <span class="material-symbols-outlined" aria-hidden="true">polyline</span>
       </button>
       <button type="button" class="dock-btn" data-action="toggle-scene-guides" aria-label="">
         <span class="dock-icon-axes" aria-hidden="true">
@@ -3530,6 +3846,7 @@ const SHELL_HTML = `
       <label class="cutout-export-option">
         <span data-bind="cutout-size-label"></span>
         <select class="cutout-export-select" data-bind="cutout-max-edge" aria-label="">
+          <option value="1024">1024 px</option>
           <option value="2048">2048 px</option>
           <option value="4096">4096 px</option>
         </select>
@@ -3538,6 +3855,9 @@ const SHELL_HTML = `
         <input type="checkbox" data-bind="cutout-supersampling" checked />
         <span data-bind="cutout-supersampling-label"></span>
       </label>
+      <button type="button" class="cutout-settings-trigger" data-action="cutout-settings" aria-haspopup="dialog">
+        <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+      </button>
     </div>
     <button type="button" class="cutout-run-btn glass-capsule" data-action="run-cutout-export">
       <span class="material-symbols-outlined" aria-hidden="true">content_cut</span>
@@ -3546,6 +3866,9 @@ const SHELL_HTML = `
   </div>
 
   <div class="cinema-controls">
+    <button type="button" class="cinema-ctrl glass-capsule" data-action="cinema-cutout">
+      <span class="material-symbols-outlined" aria-hidden="true">content_cut</span>
+    </button>
     <button type="button" class="cinema-ctrl glass-capsule" data-action="cinema-toggle-rotate" aria-label="">
       <span class="material-symbols-outlined">pause</span>
     </button>
@@ -3605,6 +3928,12 @@ const SHELL_HTML = `
           <div class="segmented" data-bind="theme-group"></div>
         </div>
         <div class="settings-section">
+          <label data-bind="scene-label"></label>
+          <div class="settings-scene">
+            <div class="settings-scene-grid" data-bind="scene-options-list"></div>
+          </div>
+        </div>
+        <div class="settings-section">
           <div class="settings-section-head">
             <label data-bind="shortcuts-label"></label>
             <button type="button" class="settings-shortcut-reset-all" data-action="reset-shortcuts">
@@ -3613,12 +3942,6 @@ const SHELL_HTML = `
             </button>
           </div>
           <div class="settings-shortcuts" data-bind="shortcuts-list"></div>
-        </div>
-        <div class="settings-section">
-          <label data-bind="scene-label"></label>
-          <div class="settings-scene">
-            <div class="settings-scene-grid" data-bind="scene-options-list"></div>
-          </div>
         </div>
         <div class="settings-section">
           <label data-bind="updates-label"></label>

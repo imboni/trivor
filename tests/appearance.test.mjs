@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
 import ts from "typescript";
-import { Group, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, Texture } from "three";
+import * as THREE from "three";
+import {
+  BufferGeometry, Group, InterleavedBuffer, InterleavedBufferAttribute, Mesh,
+  MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, Texture,
+} from "three";
 
 function loadSource(name, globals = {}, dependencies = {}) {
   const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
@@ -27,6 +31,35 @@ function appearance() {
     "./model-scene-access": { getModelScene: (host) => host.scene },
   });
 }
+
+test("scene guides never traverse, remove or dispose imported namesakes and release their own GPU objects", () => {
+  const { syncSceneGuides, releaseSceneGuides } = loadSource("scene-guides", {}, {
+    three: THREE,
+    "./model-scene-access": { getModelScene: (host) => host.scene },
+    "./scene-theme": { sceneThemeEpoch: () => 0, readSceneTheme: () => ({
+      gridLine: new THREE.Color(), gridMajor: new THREE.Color(),
+    }) },
+  });
+  const host = viewer(new MeshBasicMaterial());
+  const model = host.scene.model;
+  model.name = "trivor-scene-guides";
+  model.children[0].geometry.addEventListener("dispose", () => assert.fail("disposed model geometry"));
+  host.scene.getCamera = () => new THREE.PerspectiveCamera();
+  host.scene.boundingBox = new THREE.Box3(new THREE.Vector3(), new THREE.Vector3(1, 1, 1));
+  host.scene.target.getObjectByName = () => assert.fail("walked the entire model tree");
+  const opts = { previewGrid: true, showGuides: false };
+  syncSceneGuides(host, opts);
+  const owned = host.scene.target.children[1];
+  assert.equal(host.scene.target.children[0], model);
+  let released = 0;
+  owned.children[0].children[0].geometry.addEventListener("dispose", () => released++);
+  syncSceneGuides(host, opts);
+  assert.equal(host.scene.target.children[1], owned);
+  releaseSceneGuides(host);
+  releaseSceneGuides(host);
+  assert.equal(released, 1);
+  assert.deepEqual(host.scene.target.children, [model]);
+});
 
 function viewer(...materials) {
   const model = new Group();
@@ -172,4 +205,150 @@ test("blocked local storage does not prevent scene preference changes", () => {
   assert.equal(store.get().modelOpacity, 0.5);
   store.reset();
   assert.equal(store.get().colorPreset, "original");
+});
+
+test("texture and vertex colors are adjusted before alpha testing without repeated traversal or recompilation", () => {
+  const { syncModelAppearance } = appearance();
+  const mat = new MeshStandardMaterial({ map: new Texture(), alphaTest: 0.4, vertexColors: true });
+  const host = viewer(mat);
+  const hook = mat.onBeforeCompile;
+  const original = { preset: "original", opacity: 1 };
+  syncModelAppearance(host, { ...original, hue: 60 });
+  const shader = { uniforms: {}, fragmentShader: "#include <color_fragment>\n#include <alphatest_fragment>" };
+  mat.onBeforeCompile(shader, {});
+  assert.match(shader.fragmentShader, /diffuseColor.rgb = trivorAlbedo\(diffuseColor.rgb\);\n#include <alphatest_fragment>/);
+  const version = mat.version;
+  const traverse = host.scene.model.traverse;
+  host.scene.model.traverse = () => assert.fail("slider traversed the model");
+  syncModelAppearance(host, { ...original, hue: -180, saturation: 50, lightness: 20 });
+  assert.deepEqual([...shader.uniforms.trivorAdjust.value], [-0.5, 1.5, .2, 1]);
+  assert.equal(mat.version, version);
+  host.scene.model.traverse = traverse;
+  syncModelAppearance(host, original);
+  assert.equal(mat.onBeforeCompile, hook);
+  assert.equal(mat.alphaTest, .4);
+});
+
+test("HSL preferences persist within safe limits and reset", () => {
+  const data = new Map();
+  const { SceneOptionsStore } = loadSource("scene-options", { localStorage: {
+    getItem: key => data.get(key), setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k),
+  } });
+  const store = new SceneOptionsStore();
+  store.set({ hue: 360, saturation: -150, lightness: 16.2, colorPreset: "vintage" });
+  const saved = new SceneOptionsStore().get();
+  assert.deepEqual([saved.hue, saved.saturation, saved.lightness, saved.colorPreset], [180, -100, 16, "vintage"]);
+  store.reset();
+  assert.equal(new SceneOptionsStore().get().saturation, 0);
+});
+
+test("wireframe changes only mesh draw mode and restores the source materials", () => {
+  const { canRenderWireframe, syncModelAppearance, resetModelAppearanceCache } = appearance();
+  const mat = new MeshPhysicalMaterial({ color: 0xffffff, opacity: 0.8, alphaTest: 0.5 });
+  const flat = new MeshStandardMaterial({ flatShading: true });
+  const authored = new MeshBasicMaterial({ wireframe: true });
+  const host = viewer(mat, flat, authored, mat);
+  const guide = new MeshBasicMaterial();
+  host.scene.target.add(new Mesh(undefined, guide));
+  const mesh = host.scene.model.children[0];
+  const geometry = mesh.geometry;
+  const opts = { preset: "clay", opacity: .5, hue: 30 };
+  syncModelAppearance(host, opts);
+  const shader = mat.onBeforeCompile;
+  const before = mat.version;
+  const beforeFlat = flat.version;
+  const renders = host.scene.renders;
+  host.scene.model.traverse = () => assert.fail("model was traversed again");
+  assert.equal(canRenderWireframe(host), true);
+  syncModelAppearance(host, { ...opts, wireframe: true });
+  assert.equal(host.scene.renders, renders + 1);
+  assert.equal(mat.wireframe, true);
+  assert.equal(guide.wireframe, false);
+  assert.equal(mat.onBeforeCompile, shader);
+  assert.equal(mat.version, before, "smooth shading keeps the same program");
+  assert.equal(flat.version, beforeFlat + 1, "Three changes flat shading in wireframe mode");
+  assert.equal(mesh.geometry, geometry);
+  assert.equal(host.scene.model.children.length, 1);
+  syncModelAppearance(host, { ...opts, wireframe: true });
+  assert.equal(host.scene.renders, renders + 1, "unchanged settings do not queue a frame");
+  syncModelAppearance(host, { ...opts, opacity: .25, hue: -50, wireframe: true });
+  assert.equal(mat.wireframe, true);
+  close(mat.opacity, .2);
+  close(mat.alphaTest, .125);
+  resetModelAppearanceCache();
+  syncModelAppearance(viewer(mat, authored, flat), { preset: "original", opacity: 1 });
+  assert.equal(mat.wireframe, false);
+  assert.equal(flat.wireframe, false);
+  assert.equal(authored.wireframe, true);
+  assert.equal(mat.opacity, .8);
+  assert.equal(mat.alphaTest, .5);
+});
+
+test("wireframe limits count allocated indices once per geometry across preview replacements", () => {
+  const { syncModelAppearance, canRenderWireframe } = appearance();
+  const first = new MeshStandardMaterial();
+  const host = viewer(first);
+  const geometry = host.scene.model.children[0].geometry;
+  // Synthetic lengths exercise the 192 MiB estimate without allocating large buffers.
+  geometry.index = { array: { length: 3 * 2_097_152 } };
+  geometry.setDrawRange(0, 3);
+  host.scene.model.add(new Mesh(geometry, first));
+  host.loaded = false;
+  assert.equal(canRenderWireframe(host), false);
+  host.loaded = true;
+  assert.equal(canRenderWireframe(host), true);
+  const opts = { preset: "warm", wireframe: true, opacity: .7 };
+  syncModelAppearance(host, opts);
+  assert.equal(first.wireframe, true);
+  const detail = new MeshStandardMaterial();
+  host.scene.model = viewer(detail).scene.model;
+  host.scene.model.add(new Mesh(geometry, detail));
+  host.scene.model.children[0].geometry.index = { array: { length: 3 } };
+  assert.equal(canRenderWireframe(host), false);
+  host.scene.model.traverse = () => assert.fail("wireframe budget was recomputed");
+  syncModelAppearance(host, opts, true);
+  assert.equal(detail.wireframe, false);
+  close(detail.opacity, .7);
+  assert.equal(opts.wireframe, true);
+  const next = new MeshStandardMaterial();
+  host.scene.model = viewer(next).scene.model;
+  syncModelAppearance(host, opts, true);
+  assert.equal(next.wireframe, true);
+});
+
+test("non-indexed interleaved geometry keeps wireframe edges within its vertex count", () => {
+  const { syncModelAppearance } = appearance();
+  const mat = new MeshStandardMaterial();
+  const host = viewer(mat);
+  const geometry = new BufferGeometry();
+  const data = new InterleavedBuffer(new Float32Array(6 * 7), 7);
+  geometry.setAttribute("position", new InterleavedBufferAttribute(data, 3, 0));
+  geometry.setDrawRange(3, Infinity);
+  host.scene.model.children[0].geometry = geometry;
+  const opts = { preset: "original", wireframe: true, opacity: 1 };
+  syncModelAppearance(host, opts);
+  assert.deepEqual(geometry.drawRange, { start: 3, count: 3 });
+  assert.equal(geometry.index, null);
+  assert.equal(geometry.attributes.position.data, data);
+  syncModelAppearance(host, { ...opts, wireframe: false });
+  assert.deepEqual(geometry.drawRange, { start: 3, count: Infinity });
+  geometry.setDrawRange(0, 3);
+  syncModelAppearance(host, opts);
+  assert.deepEqual(geometry.drawRange, { start: 0, count: 3 });
+});
+
+test("wireframe survives relaunch, rejects non-booleans and resets off", () => {
+  const data = new Map([["trivor.scene.v3", JSON.stringify({ wireframe: "false", hue: 30 })]]);
+  const { SceneOptionsStore } = loadSource("scene-options", { localStorage: {
+    getItem: key => data.get(key), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k),
+  } });
+  const store = new SceneOptionsStore();
+  assert.equal(store.get().wireframe, false);
+  assert.equal(store.get().hue, 30);
+  store.toggle("wireframe");
+  store.set({ wireframe: 0, modelOpacity: .6 });
+  assert.equal(new SceneOptionsStore().get().wireframe, true);
+  assert.equal(new SceneOptionsStore().get().modelOpacity, .6);
+  store.reset();
+  assert.equal(new SceneOptionsStore().get().wireframe, false);
 });

@@ -1,9 +1,9 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { $updateSize } from "@google/model-viewer/lib/model-viewer-base.js";
 import { captureCutoutFrameOffscreen } from "../../src/cutout-display-capture";
-import { inspectGlb, THUMBNAIL_LIMITS, PreviewError, type PreviewErrorCode, type PreviewLimitDetail } from "./glb-guard";
+import { prepareThumbnailModel, readModelResponse, THUMBNAIL_LIMITS, PreviewError, type PreviewErrorCode, type PreviewLimitDetail } from "./glb-guard";
 
-interface ThumbnailRequest { url: string; name: string; requestId: string; size: number; locale?: string; }
+interface ThumbnailRequest { url: string; name: string; requestId: string; size: number; locale?: string; allowDense?: boolean; }
 type ThumbnailMessage =
   | { type: "boot" }
   | { type: "ready"; requestId: string; png: string }
@@ -55,35 +55,6 @@ function release(): void {
 
 function dispose(): void { generation++; release(); }
 
-async function fetchModel(url: URL, signal: AbortSignal): Promise<ArrayBuffer> {
-  const response = await fetch(url.href, { signal });
-  if (!response.ok) throw new PreviewError("invalid");
-  const declared = Number(response.headers.get("content-length") ?? 0);
-  if (declared > THUMBNAIL_LIMITS.file) throw new PreviewError("tooLarge", Number.isSafeInteger(declared)
-    ? { metric: "file", actual: declared, limit: THUMBNAIL_LIMITS.file } : undefined);
-  if (!response.body) {
-    const data = await response.arrayBuffer();
-    if (data.byteLength > THUMBNAIL_LIMITS.file) throw new PreviewError("tooLarge", { metric: "file", actual: data.byteLength, limit: THUMBNAIL_LIMITS.file });
-    return data;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      bytes += next.value.byteLength;
-      if (bytes > THUMBNAIL_LIMITS.file) throw new PreviewError("tooLarge", { metric: "file", actual: bytes, limit: THUMBNAIL_LIMITS.file });
-      chunks.push(next.value);
-    }
-  } finally { await reader.cancel().catch(() => {}); }
-  const data = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.length; }
-  return data.buffer;
-}
-
 async function render(request: ThumbnailRequest): Promise<void> {
   const token = ++generation;
   release();
@@ -113,9 +84,9 @@ async function render(request: ThumbnailRequest): Promise<void> {
     root.style.width = `${size}px`;
     root.style.height = `${size}px`;
     abort = new AbortController();
-    const data = await fetchModel(url, abort.signal);
+    const data = await readModelResponse(await fetch(url.href, { signal: abort.signal }), THUMBNAIL_LIMITS);
     if (token !== generation || settled) return;
-    inspectGlb(data, THUMBNAIL_LIMITS);
+    prepareThumbnailModel(data, request.allowDense === true);
     objectUrl = URL.createObjectURL(new Blob([data], { type: "model/gltf-binary" }));
     const mv = document.createElement("model-viewer");
     viewer = mv;

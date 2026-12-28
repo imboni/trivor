@@ -1,52 +1,76 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-pub struct PendingOpens(pub Mutex<Vec<String>>);
-pub struct FrontendReady(pub Mutex<bool>);
+// Queue paths until the frontend installs its listener. A single
+// lock makes the handoff atomic with Finder events arriving during startup.
+#[derive(Default)]
+pub struct PendingOpens(Mutex<StartupQueue>);
 
-pub fn allow_open_path(app: &AppHandle, path: &Path) {
-    let scope = app.asset_protocol_scope();
-    if path.is_dir() {
-        let _ = scope.allow_directory(path, true);
-    } else if path.is_file() {
-        let _ = scope.allow_file(path);
+#[derive(Default)]
+struct StartupQueue {
+    ready: bool,
+    pending: Vec<String>,
+}
+
+impl StartupQueue {
+    fn enqueue(&mut self, paths: Vec<String>) -> Option<Vec<String>> {
+        if self.ready {
+            Some(paths)
+        } else {
+            self.pending.extend(paths);
+            None
+        }
+    }
+
+    fn start(&mut self) -> Vec<String> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
     }
 }
 
-pub fn enqueue_external_open(app: &AppHandle, path: PathBuf) {
-    allow_open_path(app, &path);
-    let path_str = path.to_string_lossy().into_owned();
-    let ready = *app.state::<FrontendReady>().0.lock().expect("frontend ready");
-    if ready {
-        let _ = app.emit_to("main", "open-path", &path_str);
-    } else {
-        app.state::<PendingOpens>()
-            .0
-            .lock()
-            .expect("pending opens")
-            .push(path_str);
+pub fn enqueue_external_open(app: &AppHandle, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let immediate = app
+        .state::<PendingOpens>()
+        .0
+        .lock()
+        .expect("pending opens")
+        .enqueue(paths);
+    if let Some(paths) = immediate {
+        let _ = app.emit_to("main", "open-path", paths);
     }
 }
 
 #[tauri::command]
-pub fn complete_startup(
-    pending: State<'_, PendingOpens>,
-    ready: State<'_, FrontendReady>,
-) -> Vec<String> {
-    *ready.0.lock().expect("frontend ready") = true;
-    std::mem::take(&mut *pending.0.lock().expect("pending opens"))
+pub fn complete_startup(pending: State<'_, PendingOpens>) -> Vec<String> {
+    pending.0.lock().expect("pending opens").start()
 }
 
 #[tauri::command]
-pub fn path_kind(path: String) -> String {
-    let path = Path::new(&path);
-    if !path.exists() {
-        return "missing".into();
+pub async fn path_kind(path: String) -> Result<&'static str, String> {
+    tauri::async_runtime::spawn_blocking(move || match Path::new(&path).metadata() {
+        Ok(meta) if meta.is_dir() => "directory",
+        Ok(meta) if meta.is_file() => "file",
+        _ => "missing",
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_delivers_each_path_once_before_or_after_the_handoff() {
+        let mut queue = super::StartupQueue::default();
+        assert_eq!(queue.enqueue(vec!["a".into(), "b".into()]), None);
+        assert_eq!(queue.enqueue(vec!["c".into()]), None);
+        assert_eq!(queue.start(), ["a", "b", "c"]);
+        let batch = vec!["d".into(), "e".into()];
+        assert_eq!(queue.enqueue(batch.clone()), Some(batch));
+        assert!(queue.start().is_empty());
     }
-    if path.is_dir() {
-        return "directory".into();
-    }
-    "file".into()
 }

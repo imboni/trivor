@@ -17,7 +17,10 @@ function fixture() {
       this.classList = { add() {}, toggle() {} };
     }
     setAttribute(name, value) { this.attributes.set(name, value); }
-    appendChild(child) { this.children.push(child); }
+    appendChild(child) {
+      this.children = this.children.filter((other) => other !== child);
+      this.children.push(child);
+    }
     replaceChildren(...children) {
       this.replacements++;
       this.children = children.flatMap((node) => node.tag === "fragment" ? node.children : [node]);
@@ -134,4 +137,23 @@ test("ancestor rotation, theme changes and visibility still update the displayed
   f.widget.setActive(true);
   f.frame();
   assert.equal(f.svg.children.length, 8, "showing the widget restores the same orientation");
+});
+
+test("continuous camera rotation reuses all axis nodes, even when their depth order changes", () => {
+  const f = fixture();
+  f.widget.setActive(true);
+  f.frame();
+  const created = f.created();
+  const axis = f.axis("X");
+  const order = () => f.svg.children.filter(n => n.tag === "text").map(n => n.textContent).join("");
+  const orders = new Set([order()]);
+  for (let i = 1; i <= 60; i++) {
+    f.turntable.rotation.y = i * Math.PI / 30;
+    f.frame();
+    assert.equal(f.axis("X"), axis);
+    assert.equal(f.svg.children.length, 8);
+    orders.add(order());
+  }
+  assert.ok(orders.size > 1);
+  assert.equal(f.created(), created);
 });

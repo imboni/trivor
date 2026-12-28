@@ -211,4 +211,35 @@ do {
     print("PASS worker results deliver rendering and completion on the main thread")
 }
 
+// Pressure can arrive while a file is still being read, before a renderer
+// exists. The queue must stop both that read and all pending work immediately.
+for rendering in [false, true] {
+    let reads = Reads(), renders = Renderers()
+    let queue = ThumbnailQueue(read: reads.read, makeRenderer: renders.make)
+    var results: [String: Result<CGImage, Error>] = [:]
+    var callbacks = 0
+    func enqueue(_ name: String) {
+        queue.enqueue(url: file(name), pixels: 64) { result in
+            callbacks += 1
+            results[name] = result
+        }
+    }
+    enqueue("active")
+    enqueue("waiting")
+    if rendering { reads.attempts[0].completion(.success(document("active"))) }
+    queue.setCriticalMemoryPressure(true)
+    enqueue("during-pressure")
+    check(reads.attempts.count == 1 && reads.attempts[0].token.isCancelled, "continued reading during pressure")
+    check(renders.running == 0 && renders.operations.count == (rendering ? 1 : 0), "renderer survived pressure")
+    check(callbacks == 3 && results.values.allSatisfy { failure($0) == .memoryPressure }, "missing pressure response")
+    queue.setCriticalMemoryPressure(false)
+    renders.immediate = true
+    enqueue("healthy")
+    check(reads.attempts.count == 2, "cancelled requests restarted after pressure")
+    reads.attempts[0].completion(.success(document("stale")))
+    reads.attempts[1].completion(.success(document("healthy")))
+    check(callbacks == 4 && successful(results["healthy"]), "late results disturbed recovery")
+    print("PASS critical pressure cancels \(rendering ? "rendering" : "reading") and waiting thumbnails, then accepts only new work")
+}
+
 print("PASS thumbnail queue regression suite")

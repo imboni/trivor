@@ -1,6 +1,7 @@
 import type { UiBundle } from "./types";
 
-const MODEL_EXT = new Set(["glb", "gltf", "obj", "stl"]);
+export const MODEL_FORMATS = ["GLB", "glTF", "OBJ", "STL", "PLY", "FBX", "DAE"] as const;
+const MODEL_EXT = new Set(MODEL_FORMATS.map((name) => name.toLowerCase()));
 
 /** File extension from the basename (handles `foo.bar.gltf`). */
 export function modelExtension(path: string): string {

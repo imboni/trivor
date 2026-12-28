@@ -1,4 +1,5 @@
 import "@google/model-viewer";
+import { ModelAnimationController, type AnimationTarget } from "./model-animation";
 
 import { exportCutoutPng, type CutoutExportOptions } from "./cutout-export";
 import {
@@ -7,7 +8,7 @@ import {
   type ModelAppearanceOptions,
 } from "./model-appearance";
 import {
-  resetSceneGuideSyncCache,
+  releaseSceneGuides,
   syncSceneGuides as applySceneGuidesToModel,
   type SceneGuideSyncOptions,
 } from "./scene-guides";
@@ -27,7 +28,7 @@ interface Vector3D {
   toString(): string;
 }
 
-interface ModelViewerElement extends HTMLElement {
+type ModelViewerElement = HTMLElement & AnimationTarget & {
   src: string | null;
   readonly loaded: boolean;
   cameraTarget: string;
@@ -147,6 +148,7 @@ function createModelViewerElement(): ModelViewerElement {
 }
 
 function releaseViewer(element: ModelViewerElement): void {
+  releaseSceneGuides(element);
   // Disconnect's built-in disposal is delayed. Release GPU resources immediately,
   // and again if an already-started decoder finishes after cancellation.
   const dispose = () => getModelScene(element)?.dispose();
@@ -212,6 +214,7 @@ async function waitForCameraSettled(mv: ModelViewerElement): Promise<void> {
 
 /** Reset camera + turntable before loading another model on the same viewer. */
 async function prepareModelSwap(mv: ModelViewerElement, current: () => boolean): Promise<void> {
+  releaseSceneGuides(mv);
   mv.resetTurntableRotation(0);
   mv.cameraTarget = "auto auto auto";
   mv.cameraOrbit = "auto auto auto";
@@ -240,6 +243,7 @@ function bindWheelZoom(target: HTMLElement, viewport: ModelViewport): void {
 export class ModelViewport {
   private mv: ModelViewerElement;
   readonly host: HTMLElement;
+  readonly animation = new ModelAnimationController();
 
   private savedCamera: SavedCamera | null = null;
   private framingInsets: ViewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -300,6 +304,7 @@ export class ModelViewport {
     this.refinementViewport?.loadAbort?.abort();
     if (this.refinementViewport) {
       this.refinementViewport.loadGen++;
+      this.refinementViewport.animation.dispose();
       releaseViewer(this.refinementViewport.mv);
     }
     this.refinementViewport = null;
@@ -328,24 +333,45 @@ export class ModelViewport {
       if (!current()) return false;
       return await this.withSceneLock(async () => {
         if (!current()) return false;
-        const pose = this.captureLiveCamera();
         const next = incoming.mv;
-        const rotating = this.isAutoRotateActive();
         const initial = this.savedCamera;
         for (const attr of ["min-camera-orbit", "max-camera-orbit"]) {
           const value = previous.getAttribute(attr);
           if (value !== null) next.setAttribute(attr, value);
         }
+        await next.updateComplete;
+        if (!current()) return false;
+        if (this.guideOptions) applySceneGuidesToModel(next, this.guideOptions, true);
+        if (this.appearanceOptions) applyModelAppearanceToModel(next, this.appearanceOptions, true);
+        // Prepare animation on the hidden replacement. The live controller must
+        // keep owning previous until all asynchronous work has been accepted.
+        let animation = await this.animation.settledState();
+        while (current()) {
+          await incoming.animation.bind(next, animation);
+          if (!current()) return false;
+          const latest = await this.animation.settledState();
+          if (latest.name === animation.name) { animation = latest; break; }
+          animation = latest;
+        }
+        if (!current()) return false;
+        const preparedAnimation = incoming.animation.state;
+        const sameClip = animation.name !== null && preparedAnimation.name === animation.name;
+        preparedAnimation.currentTime = sameClip && animation.duration > 0
+          ? animation.currentTime / animation.duration * preparedAnimation.duration : 0;
+        preparedAnimation.paused = !sameClip || animation.paused;
+        preparedAnimation.speed = animation.speed;
+        incoming.animation.unbind();
+        // Copy the live camera after asynchronous animation preparation: the
+        // foreground stays interactive until this synchronous handoff.
+        const pose = this.captureLiveCamera();
+        const rotating = this.isAutoRotateActive();
         next.resetTurntableRotation(pose.turntableYaw);
         next.cameraTarget = formatTarget({ x: pose.targetX, y: pose.targetY, z: pose.targetZ });
         next.cameraOrbit = formatOrbit({ theta: pose.theta, phi: pose.phi, radius: pose.radiusM });
         next.fieldOfView = fieldOfViewAttribute(next, pose.fieldOfViewDeg);
-        await next.updateComplete;
-        if (!current()) return false;
         next.jumpCameraToGoal();
-        if (this.guideOptions) applySceneGuidesToModel(next, this.guideOptions, true);
-        if (this.appearanceOptions) applyModelAppearanceToModel(next, this.appearanceOptions, true);
         this.mv = next;
+        this.animation.adoptPrepared(next, preparedAnimation);
         this.savedCamera = initial;
         this.clearZoomGoal();
         this.host.appendChild(next);
@@ -444,16 +470,23 @@ export class ModelViewport {
   private replaceViewerElement(): void {
     releaseViewer(this.mv);
     this.mv = createModelViewerElement();
+    if (this.presentationMode) applyScenePresentation(this.mv, true);
     this.host.appendChild(this.mv);
     this.applyCursorHidden();
   }
 
   async load(assetUrl: string, loadErrorMessage = "Failed to load model"): Promise<void> {
     this.cancelRefinement();
+    this.animation.unbind();
     this.clearZoomGoal();
     // Reserve the generation before the first await: clear/stop must also
     // invalidate loads that have not started the custom element's decoder yet.
-    this.loadAbort?.abort();
+    if (this.loadAbort) {
+      this.loadAbort.abort();
+      // model-viewer's error event carries no source URL. An interrupted
+      // decoder must not be able to mark its replacement as loaded or failed.
+      this.replaceViewerElement();
+    }
     const abort = new AbortController();
     this.loadAbort = abort;
     const gen = ++this.loadGen;
@@ -484,7 +517,7 @@ export class ModelViewport {
     try {
       await customElements.whenDefined("model-viewer");
       if (!current()) return;
-      if (mv.src && mv.src !== assetUrl) {
+      if (mv.src && (mv.src !== assetUrl || !mv.loaded)) {
         await prepareModelSwap(mv, current);
       }
       if (!current()) return;
@@ -516,7 +549,7 @@ export class ModelViewport {
           finish(() => reject(new Error(reason || loadErrorMessage)));
         };
         abort.signal.addEventListener("abort", () => finish(resolve), { once: true });
-        mv.addEventListener("load", onReady, { once: true, signal: abort.signal });
+        mv.addEventListener("load", onReady, { signal: abort.signal });
         mv.addEventListener("error", onError, { once: true, signal: abort.signal });
 
         mv.src = assetUrl;
@@ -536,6 +569,7 @@ export class ModelViewport {
           }
         })();
       });
+      if (current()) await this.animation.bind(mv);
     } finally {
       abort.abort();
       if (this.loadAbort === abort) this.loadAbort = undefined;
@@ -545,13 +579,13 @@ export class ModelViewport {
   /** Drop the WebGL scene; recreating the element is reliable in WKWebView. */
   clear(): void {
     this.cancelRefinement();
+    this.animation.unbind();
     this.clearZoomGoal();
     this.loadAbort?.abort();
     this.loadAbort = undefined;
     this.loadGen++;
     this.savedCamera = null;
     this.presentationMode = false;
-    resetSceneGuideSyncCache();
     resetModelAppearanceCache();
     this.replaceViewerElement();
   }
@@ -628,8 +662,10 @@ export class ModelViewport {
     this.mv.resetTurntableRotation(snap.turntableYaw ?? 0);
     this.syncCameraAttributesFromState();
 
+    const viewer = this.mv;
+    const generation = this.loadGen;
     requestAnimationFrame(() => {
-      if (!this.mv.src || !this.savedCamera) return;
+      if (viewer !== this.mv || generation !== this.loadGen || !viewer.src || snap !== this.savedCamera) return;
       this.applySavedCamera();
     });
     return true;
@@ -704,18 +740,44 @@ export class ModelViewport {
     }
   }
 
-  /** Transparent PNG cropped to the model silhouette at the current camera angle. */
+  /** Freeze the pose through measurement and capture, including optional camera fitting. */
   async exportCutout(
     guideOpts: SceneGuideSyncOptions,
     options?: CutoutExportOptions,
   ): Promise<Uint8Array> {
-    return this.withSceneLock(() => exportCutoutPng({
-      mv: this.mv,
-      guideOpts,
-      syncGuides: (opts) => applySceneGuidesToModel(this.mv, opts),
-      getPresentation: () => this.presentationMode,
-      setPresentation: (enabled) => this.setPresentationMode(enabled),
-      options,
+    return this.captureViews(guideOpts, options, [undefined]).then(([bytes]) => bytes);
+  }
+
+  exportFourViews(
+    guideOpts: SceneGuideSyncOptions, options: CutoutExportOptions,
+    next: (index: number) => Promise<boolean>,
+  ): Promise<Uint8Array[]> {
+    return this.captureViews(guideOpts, {
+      ...options, autoFit: true, maxLongEdge: Math.min(options.maxLongEdge, 2048),
+    }, [0, Math.PI / 2, Math.PI, -Math.PI / 2], next);
+  }
+
+  private captureViews(
+    guideOpts: SceneGuideSyncOptions, options: CutoutExportOptions | undefined,
+    angles: Array<number | undefined>, next?: (index: number) => Promise<boolean>,
+  ): Promise<Uint8Array[]> {
+    const generation = this.loadGen;
+    return this.withSceneLock(() => this.animation.withFrozen(async () => {
+      const mv = this.mv;
+      const frames: Uint8Array[] = [];
+      const pose = {};
+      for (const [index, angle] of angles.entries()) {
+        if (next && !await next(index)) throw new Error("cancelled");
+        if (generation !== this.loadGen || mv !== this.mv || !mv.src) throw new Error("cancelled");
+        frames.push(await exportCutoutPng({
+          mv, guideOpts, pose,
+          syncGuides: (opts) => applySceneGuidesToModel(mv, opts),
+          getPresentation: () => this.presentationMode,
+          setPresentation: (enabled) => this.setPresentationMode(enabled),
+          options: options && { ...options, angle },
+        }));
+      }
+      return frames;
     }));
   }
 

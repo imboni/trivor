@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleIdentifier</key><string>__IDENTIFIER__.quicklook</string>
   <key>CFBundleName</key><string>TrivorQuickLook</string>
-  <key>CFBundleDisplayName</key><string>Trivor GLB Preview</string>
+  <key>CFBundleDisplayName</key><string>Trivor GLB &amp; glTF Preview</string>
   <key>CFBundleExecutable</key><string>TrivorQuickLook</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>__VERSION__</string>
@@ -18,7 +18,7 @@
     <key>NSExtensionAttributes</key>
     <dict>
       <key>QLSupportedContentTypes</key>
-      <array><string>org.khronos.glb</string></array>
+      <array><string>org.khronos.glb</string><string>org.khronos.gltf</string></array>
       <key>QLSupportsSearchableItems</key><false/>
     </dict>
   </dict>
