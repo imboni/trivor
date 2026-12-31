@@ -1,242 +1,388 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en" data-theme="dark" data-site-version="0.6.0">
   <head>
-    <meta charset="UTF-8" />
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <script>
-      (function () {
-        var theme = localStorage.getItem("trivor-site-theme");
-        if (theme !== "light" && theme !== "dark") {
-          theme = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-        }
-        document.documentElement.dataset.theme = theme;
+      (() => {
+        let theme;
+        try {
+          theme = localStorage.getItem("trivor-site-theme");
+        } catch {}
+        document.documentElement.dataset.theme = ["light", "dark"].includes(theme)
+          ? theme
+          : matchMedia("(prefers-color-scheme: light)").matches
+            ? "light"
+            : "dark";
       })();
     </script>
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Trivor 0.6.0 for macOS. Play GLB and glTF animations, inspect seven 3D formats, preview in Finder and export PNG, OBJ or STL." />
-    <meta property="og:title" content="Trivor — macOS 3D Model Viewer" />
-    <meta property="og:description" content="Trivor 0.6.0 for macOS. Play GLB and glTF animations, inspect seven 3D formats, preview in Finder and export PNG, OBJ or STL." />
-    <meta property="og:type" content="website" />
-    <meta property="og:image" id="og-image" content="assets/screenshot-dark.png?v=0.6.0" />
-    <meta name="theme-color" id="theme-color" content="#121316" />
-    <title>Trivor — macOS 3D Model Viewer</title>
-    <link rel="icon" href="assets/logo.png" type="image/png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:ital,wght@0,400;0,500;1,400&family=Noto+Serif+SC:wght@400;500&display=swap"
-      rel="stylesheet"
+    <title>Trivor — 3D model viewer for macOS</title>
+    <meta
+      name="description"
+      content="Trivor 0.6.0 is a free, open-source 3D viewer for Mac. Preview GLB and glTF in Finder, play animations, inspect meshes and export transparent PNGs."
     />
-    <link rel="stylesheet" href="styles.css?v=0.6.0" />
+    <meta property="og:title" content="Trivor — 3D model viewer for macOS" />
+    <meta
+      property="og:description"
+      content="Trivor 0.6.0 is a free, open-source 3D viewer for Mac. Preview GLB and glTF in Finder, play animations, inspect meshes and export transparent PNGs."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="https://imboni.github.io/trivor/assets/screenshot-dark.png?v=0.6.0" />
+    <meta name="theme-color" content="#080e1c" />
+    <link rel="icon" href="assets/prism.png" />
+    <link rel="preload" href="assets/fonts/inter-700.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="styles.css?v=0.6.0&amp;rev=1" />
+    <script type="module" src="main.js?v=0.6.0&amp;rev=1"></script>
   </head>
-  <body>
-    <svg xmlns="http://www.w3.org/2000/svg" class="icon-sprite" aria-hidden="true">
-      <symbol id="icon-view" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-        <circle cx="12" cy="12" r="8.5" />
-        <ellipse cx="12" cy="12" rx="8.5" ry="3.5" transform="rotate(-18 12 12)" />
-        <path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3" stroke-linecap="round" />
+  <body id="top">
+    <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols" width="0" height="0">
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
+      <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></symbol>
+      <symbol id="sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4.5" />
+        <path d="M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.45 1.45m12.7 12.7 1.45 1.45m0-15.6-1.45 1.45m-12.7 12.7L4.2 19.8" />
       </symbol>
-      <symbol id="icon-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+      <symbol id="moon" viewBox="0 0 24 24"><path d="M21.1 13A9.3 9.3 0 1 1 11 2.9 7.6 7.6 0 0 0 21.1 13Z" /></symbol>
+      <symbol id="globe" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9.6" />
+        <ellipse cx="12" cy="12" rx="4.2" ry="9.6" />
+        <path d="M2.4 12h19.2" />
+      </symbol>
+      <symbol id="github" viewBox="0 0 24 24">
         <path
-          d="M4 8V18a1.5 1.5 0 0 0 1.5 1.5H18A1.5 1.5 0 0 0 19.5 18V10a1.5 1.5 0 0 0-1.5-1.5H11L9 6.5H5.5A1.5 1.5 0 0 0 4 8Z"
-          stroke-linejoin="round"
+          stroke="none"
+          fill="currentColor"
+          d="M12 .7a11.55 11.55 0 0 0-3.65 22.5c.58.1.8-.25.8-.56v-2.17c-3.24.69-3.91-1.36-3.91-1.36-.52-1.35-1.29-1.7-1.29-1.7-1.06-.73.08-.71.08-.71 1.17.08 1.78 1.19 1.78 1.19 1.04 1.78 2.73 1.27 3.4.97.1-.75.4-1.27.74-1.56-2.58-.29-5.29-1.3-5.29-5.72 0-1.27.45-2.31 1.2-3.12-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.2 1.19a11.23 11.23 0 0 1 5.84 0c2.22-1.5 3.2-1.19 3.2-1.19.64 1.6.24 2.78.12 3.08.75.81 1.2 1.85 1.2 3.12 0 4.43-2.72 5.42-5.3 5.71.41.36.79 1.06.79 2.15v3.2c0 .31.22.67.81.56A11.55 11.55 0 0 0 12 .7Z"
         />
       </symbol>
-      <symbol id="icon-mac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-        <rect x="3" y="5" width="18" height="12" rx="2" />
-        <path d="M2 19h20" stroke-linecap="round" />
+      <symbol id="apple" viewBox="0 0 24 24">
+        <path
+          stroke="none"
+          fill="currentColor"
+          d="M17.04 12.7c.03 3.46 3.02 4.61 3.06 4.62-.03.09-.48 1.66-1.58 3.27-.95 1.39-1.94 2.76-3.5 2.79-1.53.03-2.02-.91-3.76-.91-1.75 0-2.29.88-3.73.94-1.51.06-2.66-1.51-3.62-2.89C1.95 17.68.45 12.5 2.46 9.01 3.46 7.28 5.23 6.18 7.16 6.15c1.47-.03 2.86.99 3.76.99.89 0 2.57-1.23 4.33-1.05.74.03 2.81.3 4.14 2.24-.11.06-2.38 1.38-2.35 4.37ZM14.2 4.22C15 3.25 15.55 1.9 15.41.55c-1.16.05-2.57.77-3.4 1.75-.75.87-1.41 2.24-1.23 3.56 1.29.11 2.61-.66 3.42-1.64Z"
+          transform="translate(1)"
+        />
       </symbol>
-      <symbol id="icon-cutout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-        <circle cx="6" cy="6" r="2.5" />
-        <circle cx="6" cy="18" r="2.5" />
-        <path d="M8.12 8.12 20 20M8.12 15.88 20 4" stroke-linecap="round" />
+      <symbol id="play" viewBox="0 0 24 24">
+        <path d="M6.5 4.8a1 1 0 0 1 1.54-.85l11.4 7.2a1 1 0 0 1 0 1.7l-11.4 7.2a1 1 0 0 1-1.54-.85Z" />
+      </symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path d="M7.8 5v14M16.2 5v14" stroke-width="3.4" /></symbol>
+      <symbol id="wire" viewBox="0 0 24 24">
+        <path d="M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10M3 7l9-5 9 15M3 17l9-15M3 17h18" stroke-width="1.45" />
+      </symbol>
+      <symbol id="reset" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2.1 8M3 4v6h6" /></symbol>
+      <symbol id="export" viewBox="0 0 24 24">
+        <path d="M4 15v4a1.8 1.8 0 0 0 1.8 1.8h12.4A1.8 1.8 0 0 0 20 19v-4M12 15V2.5M7 7.5l5-5 5 5" />
+      </symbol>
+      <symbol id="drag" viewBox="0 0 24 24">
+        <path d="M12 2v20M2 12h20M9 5l3-3 3 3M5 9l-3 3 3 3m14-6 3 3-3 3M9 19l3 3 3-3" />
+      </symbol>
+      <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" /></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5" /></symbol>
+      <symbol id="folder" viewBox="0 0 24 24">
+        <path
+          d="M2 17V6a2 2 0 0 1 2-2h5l3 3h7a2 2 0 0 1 2 2v1M3 20l1.6-8.4A2 2 0 0 1 6.5 10H21a1 1 0 0 1 .97 1.25l-1.9 7.5A1.7 1.7 0 0 1 18.4 20Z"
+        />
+      </symbol>
+      <symbol id="scan" viewBox="0 0 24 24">
+        <path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3" />
+        <path d="m12 6 5 3v6l-5 3-5-3V9Zm0 6 5-3m-5 3L7 9m5 3v6" />
+      </symbol>
+      <symbol id="cut" viewBox="0 0 24 24">
+        <circle cx="6" cy="6" r="3" />
+        <circle cx="6" cy="18" r="3" />
+        <path d="M8.2 8.2 20 20M8.2 15.8 20 4" />
+      </symbol>
+      <symbol id="film" viewBox="0 0 24 24">
+        <path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9.5 8.25l6 3.75-6 3.75Z" />
       </symbol>
     </svg>
 
-    <div class="viewport-bg is-grid-idle" id="viewport-bg" aria-hidden="true">
-      <div class="perspective-scene" id="perspective-scene">
-        <div class="perspective-grid perspective-grid--far" id="grid-far"></div>
-        <div class="perspective-grid perspective-grid--near" id="grid-near"></div>
+    <header class="shell header">
+      <a class="brand" href="#top">
+        <img src="assets/prism.png" alt="" width="44" height="44" />
+        Trivor
+      </a>
+      <nav id="navigation" aria-label="Main" data-label="navigation">
+        <a href="#features" data-i18n="features">Features</a>
+        <a href="#formats" data-i18n="formats">Formats</a>
+        <a href="#faq" data-i18n="faq">FAQ</a>
+      </nav>
+      <div class="tools">
+        <button id="lang-toggle" aria-label="Switch to Chinese">
+          <svg aria-hidden="true"><use href="#globe" /></svg>
+          <span>中文</span>
+        </button>
+        <button id="theme-toggle" aria-label="Switch to light appearance">
+          <svg aria-hidden="true">
+            <use href="#sun" class="dark-only" />
+            <use href="#moon" class="light-only" />
+          </svg>
+        </button>
+        <a href="https://github.com/imboni/trivor" data-href="repo" aria-label="GitHub">
+          <svg aria-hidden="true"><use href="#github" /></svg>
+        </a>
+        <button id="menu" aria-controls="navigation" aria-expanded="false" data-label="menu" aria-label="Navigation menu" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 8h18M3 16h18" />
+            <use href="#close" />
+          </svg>
+        </button>
       </div>
-      <div class="perspective-glow" id="perspective-glow"></div>
-    </div>
+    </header>
 
-    <div class="site-shell">
-      <header class="site-header">
-        <div class="container header-inner">
-          <a class="brand" href="#top" aria-label="Trivor home">
-            <img src="assets/logo.png" width="28" height="28" alt="" />
-            <span>Trivor</span>
-          </a>
-          <div class="header-util">
-            <button class="util-btn" id="lang-toggle" type="button">中文</button>
-            <button class="util-btn util-btn-icon" id="theme-toggle" type="button" aria-label="Toggle theme">
-              ☀
+    <main>
+      <section class="stage" aria-labelledby="title">
+        <div class="landscape" aria-hidden="true"><div class="terrain"></div></div>
+        <div class="shell hero">
+          <div class="intro">
+            <a class="release" href="https://github.com/imboni/trivor/releases/tag/v0.6.0" data-href="release-notes">
+              <span>v0.6.0</span>
+              <span data-i18n="releaseNotes">What’s new</span>
+              <svg aria-hidden="true"><use href="#chevron" /></svg>
+            </a>
+            <h1 id="title">
+              <span data-i18n="titleOne">See every</span>
+              <span data-i18n="titleTwo">dimension.</span>
+            </h1>
+            <p class="lede" data-i18n="description">
+              A lightweight 3D model viewer for macOS. Preview in Finder, play animations and export from any angle.
+            </p>
+            <div class="actions">
+              <a class="button primary" data-href="releases" href="https://github.com/imboni/trivor/releases/latest">
+                <svg aria-hidden="true"><use href="#apple" /></svg>
+                <span data-i18n="download">Download for macOS</span>
+              </a>
+              <a class="button glass" href="#features">
+                <span data-i18n="explore">Explore features</span>
+                <svg aria-hidden="true"><use href="#chevron" /></svg>
+              </a>
+            </div>
+            <p class="requirements" data-i18n="requirements">Free &amp; open source · macOS 13+ · Apple Silicon &amp; Intel</p>
+          </div>
+
+          <div class="demo" role="group" aria-label="Interactive camera model" data-label="demo">
+            <div class="viewport">
+              <div class="orbit" aria-hidden="true"></div>
+              <img
+                class="poster"
+                src="assets/orbit.webp"
+                width="1520"
+                height="1156"
+                alt="An orange and cream 3D camera"
+                data-alt="camera"
+                fetchpriority="high"
+              />
+              <canvas
+                hidden
+                tabindex="0"
+                role="img"
+                aria-label="Camera model. Drag or use the arrow keys to rotate."
+                data-label="rotate"
+              ></canvas>
+            </div>
+            <div class="controls glass" hidden>
+              <button id="spin" aria-pressed="false" data-label="spin" aria-label="Auto-rotate">
+                <svg aria-hidden="true">
+                  <use href="#play" class="play" />
+                  <use href="#pause" class="pause" />
+                </svg>
+              </button>
+              <button id="mesh" aria-pressed="false" data-label="wire" aria-label="Wireframe">
+                <svg aria-hidden="true"><use href="#wire" /></svg>
+              </button>
+              <button id="reset-view" data-label="reset" aria-label="Reset view">
+                <svg aria-hidden="true"><use href="#reset" /></svg>
+              </button>
+              <span class="divider"></span>
+              <button id="save" data-label="save" aria-label="Save transparent PNG">
+                <svg aria-hidden="true"><use href="#export" /></svg>
+                PNG
+              </button>
+            </div>
+            <p class="drag-hint" hidden>
+              <svg aria-hidden="true"><use href="#drag" /></svg>
+              <span data-i18n="drag">Drag to rotate</span>
+            </p>
+            <p class="notice" role="status"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="shell formats" id="formats" aria-labelledby="format-title">
+        <details>
+          <summary>
+            <span id="format-title" data-i18n="supported">Supported formats</span>
+            <span class="extensions">
+              <span>GLB</span>
+              <span>glTF</span>
+              <span>OBJ</span>
+              <span>STL</span>
+              <span>PLY</span>
+              <span>FBX</span>
+              <span>DAE</span>
+            </span>
+            <span class="detail-icon">
+              <svg aria-hidden="true"><use href="#chevron" /></svg>
+            </span>
+          </summary>
+          <dl class="file-guide">
+            <div>
+              <dt>GLB · glTF</dt>
+              <dd data-i18n="gltf">Inspect scenes, materials and animations. Save a self-contained GLB or an embedded glTF.</dd>
+            </div>
+            <div>
+              <dt>OBJ · STL</dt>
+              <dd data-i18n="mesh">
+                Open static meshes and export geometry with face normals. OBJ and STL exports use the default pose.
+              </dd>
+            </div>
+            <div>
+              <dt>PLY · FBX · DAE</dt>
+              <dd data-i18n="converted">
+                Import static meshes with basic colors. File limits are 32 MiB for PLY, 16 MiB for FBX and 8 MiB for DAE.
+              </dd>
+            </div>
+          </dl>
+        </details>
+      </section>
+
+      <section class="shell features" id="features" aria-labelledby="feature-title">
+        <h2 id="feature-title" data-i18n="featureTitle">Inside Trivor</h2>
+        <div class="workspace">
+          <div class="preview">
+            <picture>
+              <source type="image/webp" srcset="assets/screenshot-dark.webp?v=0.6.0" />
+              <img
+                width="1920"
+                height="1131"
+                src="assets/screenshot-dark.png?v=0.6.0"
+                alt="Trivor showing the Orbit camera, model library, animation timeline and inspector"
+                data-alt="screenshot"
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
+            <button class="glass" id="enlarge" data-label="expand" aria-label="Expand screenshot" hidden>
+              <svg aria-hidden="true"><use href="#expand" /></svg>
             </button>
           </div>
-        </div>
-      </header>
-
-      <main id="top">
-        <section class="hero">
-          <div class="container">
-            <img class="empty-mark" src="assets/logo.png" width="64" height="64" alt="Trivor" />
-            <h1 class="hero-brand">Trivor</h1>
-            <p class="hero-brand-sub" data-i18n="heroBrandSub" hidden>极视</p>
-            <p class="hero-tagline" data-i18n="heroTagline">See every dimension.</p>
-            <div class="hero-actions">
-              <a class="btn btn-primary" href="https://github.com/imboni/trivor/releases/latest" data-href="releases" data-i18n="download">Download for macOS</a>
-            </div>
-            <p class="hero-release">
-              <a href="https://github.com/imboni/trivor/releases/tag/v0.6.0" data-href="release-notes" data-i18n="releaseNotes">New in 0.6.0 · Animation &amp; export</a>
-            </p>
-            <p class="hero-meta" data-i18n="heroMeta">macOS 13+ · Apple Silicon &amp; Intel · Free</p>
-            <p class="hero-desc" data-i18n="heroDesc">Open a model or folder in one dialog. Explore the details, play an animation and save the frame you want. Your models stay on your Mac.</p>
-            <p class="hero-quote" data-i18n="heroQuote">Blank as paper—awaiting the stroke of mountains.</p>
-            <nav class="page-links" aria-label="Sections">
-              <a href="#features" data-i18n="linkFeatures">Features</a>
-              <a href="#faq" data-i18n="linkFaq">FAQ</a>
-              <a href="https://github.com/imboni/trivor" data-href="repo" data-i18n="linkGitHub">GitHub</a>
-            </nav>
-          </div>
-        </section>
-
-        <section class="preview">
-          <div class="container">
-            <div class="preview-frame motion-scroll">
-              <div class="preview-media">
-                <picture class="screenshot-picture screenshot--dark">
-                  <source srcset="assets/screenshot-dark.webp?v=0.6.0" type="image/webp" />
-                  <img
-                    class="screenshot"
-                    src="assets/screenshot-dark.png?v=0.6.0"
-                    width="1920"
-                    height="1131"
-                    alt="The Trivor workspace showing a 3D camera, animation timeline and material inspector"
-                    data-i18n-alt="screenshotAlt"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </picture>
-                <picture class="screenshot-picture screenshot--light">
-                  <source srcset="assets/screenshot-light.webp?v=0.6.0" type="image/webp" />
-                  <img
-                    class="screenshot"
-                    src="assets/screenshot-light.png?v=0.6.0"
-                    width="1920"
-                    height="1131"
-                    alt="The Trivor workspace showing a 3D camera, animation timeline and material inspector"
-                    data-i18n-alt="screenshotAlt"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </picture>
-                <div class="preview-shine" aria-hidden="true"></div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="section" id="features">
-          <div class="container">
-            <h2 class="section-title motion-scroll" data-i18n="featuresTitle">Built for quick inspection</h2>
-            <div class="feature-grid" data-reveal-group>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-mac" /></svg>
-                </div>
-                <h3 data-i18n="featureMacTitle">Preview right in Finder</h3>
-                <p data-i18n="featureMacDesc">Press Space on a GLB or glTF to rotate, zoom and fit the model. Finder also shows thumbnails, with a simplified view for some heavy assets.</p>
-              </article>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-view" /></svg>
-                </div>
-                <h3 data-i18n="featureAdaptiveTitle">More room on capable Macs</h3>
-                <p data-i18n="featureAdaptiveDesc">Quick Look adjusts capacity to your memory, GPU and system conditions, with four file budgets from 128 to 512 MiB.</p>
-              </article>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-view" /></svg>
-                </div>
-                <h3 data-i18n="featureViewTitle">Play, pause, inspect</h3>
-                <p data-i18n="featureViewDesc">Switch GLB or glTF clips, scrub to a pose and play at 0.25× to 2× speed. Turn on wireframe to inspect the mesh.</p>
-              </article>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-folder" /></svg>
-                </div>
-                <h3 data-i18n="featureBrowseTitle">One library, seven formats</h3>
-                <p data-i18n="featureBrowseDesc">Open GLB, glTF, OBJ and STL or import static PLY, FBX and DAE meshes. Drop folders together and press ⌘F to search.</p>
-              </article>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-mac" /></svg>
-                </div>
-                <h3 data-i18n="featureLargeTitle">Large models, in stages</h3>
-                <p data-i18n="featureLargeDesc">Start with a lightweight overview of large GLB or glTF assets in the app, then load more detail while keeping your view.</p>
-              </article>
-              <article class="feature-card glass motion-child">
-                <div class="feature-icon" aria-hidden="true">
-                  <svg><use href="#icon-cutout" /></svg>
-                </div>
-                <h3 data-i18n="featureCutoutTitle">Take a frame or a mesh</h3>
-                <p data-i18n="featureCutoutDesc">Adjust colors, copy a transparent PNG or save four views. Export GLB, embedded glTF or static geometry as OBJ or STL.</p>
-              </article>
-            </div>
-          </div>
-        </section>
-
-        <section class="section faq-section" id="faq">
-          <div class="container">
-            <h2 class="section-title motion-scroll" data-i18n="faqTitle">FAQ</h2>
-            <div class="faq-list" data-reveal-group>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ1">How do I install Trivor?</h3>
-                <p class="faq-a" data-i18n="faqA1">Download the DMG, drag Trivor to Applications, then launch it from Launchpad or Finder.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ2">macOS says Trivor can't be opened — what should I do?</h3>
-                <p class="faq-a" data-i18n="faqA2">The current release is ad-hoc signed and has not been notarized by Apple. If macOS blocks it, try opening it once, then go to System Settings → Privacy &amp; Security and choose Open Anyway for Trivor.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ3">Which file formats are supported?</h3>
-                <p class="faq-a" data-i18n="faqA3">The app opens GLB, glTF, OBJ and STL. Static mesh imports support PLY up to 32 MiB, FBX up to 16 MiB and DAE up to 8 MiB. Finder supports self-contained GLB and glTF with embedded or accessible same-folder resources.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ4">What are the system requirements?</h3>
-                <p class="faq-a" data-i18n="faqA4">macOS 13 Ventura or later. The universal app runs on Apple Silicon and Intel. We tested 0.6.0 on macOS 27.3.1 with Apple Silicon.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ6">How large can a Finder preview be?</h3>
-                <p class="faq-a" data-i18n="faqA6">Space previews use file budgets of 128, 256, 384 or 512 MiB, selected automatically. Decoded textures, geometry and scene complexity also count; memory or thermal pressure can lower capacity. Background thumbnails keep a 64 MiB file limit. Open larger models in the app for progressive previews.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ7">How do I enable Finder previews?</h3>
-                <p class="faq-a" data-i18n="faqA7">Install Trivor in Applications, select a supported GLB or glTF and press Space. If needed, search System Settings for Extensions and enable Trivor GLB &amp; glTF Preview and Trivor GLB &amp; glTF Thumbnail under Quick Look.</p>
-              </article>
-              <article class="faq-item glass motion-child">
-                <h3 class="faq-q" data-i18n="faqQ5">Where can I find previous releases?</h3>
-                <p class="faq-a">
-                  <a class="link-subtle" href="https://github.com/imboni/trivor/releases" data-href="releases-all" data-i18n="faqA5">Browse all releases on GitHub</a>
+          <ul class="feature-list">
+            <li>
+              <svg aria-hidden="true"><use href="#folder" /></svg>
+              <div>
+                <h3 data-i18n="finderTitle">Press Space in Finder</h3>
+                <p data-i18n="finderBody">
+                  Rotate and zoom a GLB or glTF in Quick Look. In Trivor, open a file or folder from one dialog and search with ⌘F.
                 </p>
-              </article>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      <footer class="site-footer">
-        <div class="container footer-inner">
-          <p class="footer-copy" data-i18n="footerCopy">Copyright © 2026 imboni and contributors.</p>
-          <nav class="footer-links" aria-label="Links">
-            <a href="https://github.com/imboni/trivor" data-href="repo" data-i18n="linkGitHub">GitHub</a>
-            <a href="https://github.com/imboni/trivor/releases" data-href="releases-all" data-i18n="footerReleases">Release history</a>
-            <a href="https://github.com/imboni/trivor/issues" data-href="issues" data-i18n="footerIssues">Feedback</a>
-          </nav>
+              </div>
+            </li>
+            <li>
+              <svg aria-hidden="true"><use href="#scan" /></svg>
+              <div>
+                <h3 data-i18n="largeTitle">Explore large scenes in stages</h3>
+                <p data-i18n="largeBody">
+                  Start with the structure of a large GLB or glTF. Keep your viewpoint as finer geometry and textures load.
+                </p>
+              </div>
+            </li>
+            <li>
+              <svg aria-hidden="true"><use href="#film" /></svg>
+              <div>
+                <h3 data-i18n="animationTitle">Find the right frame</h3>
+                <p data-i18n="animationBody">
+                  Choose an animation, play at 0.25× to 2× speed or scrub the timeline. Switch to wireframe to check the mesh.
+                </p>
+              </div>
+            </li>
+            <li>
+              <svg aria-hidden="true"><use href="#cut" /></svg>
+              <div>
+                <h3 data-i18n="exportTitle">Save the view you want</h3>
+                <p data-i18n="exportBody">
+                  Adjust colors and opacity, copy a transparent PNG with ⇧⌘C or export four orthographic views of the same pose.
+                </p>
+              </div>
+            </li>
+          </ul>
         </div>
-      </footer>
-    </div>
+      </section>
 
-    <script type="module" src="main.js?v=0.6.0"></script>
+      <section class="shell faq" id="faq" aria-labelledby="faq-title">
+        <div>
+          <h2 id="faq-title" data-i18n="faqTitle">Common questions</h2>
+          <a class="text-link" href="https://github.com/imboni/trivor/issues" data-href="issues">
+            <span data-i18n="feedback">Ask on GitHub</span>
+            <svg aria-hidden="true"><use href="#arrow" /></svg>
+          </a>
+        </div>
+        <div class="answers">
+          <details>
+            <summary data-i18n="installQ">How do I install Trivor?</summary>
+            <p data-i18n="installA">
+              Download the DMG from GitHub Releases, open it and drag Trivor to Applications. The universal app supports Apple
+              Silicon and Intel Macs running macOS 13 Ventura or later.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="openQ">Why does macOS block the first launch?</summary>
+            <p data-i18n="openA">
+              This release is ad hoc signed and has not been notarized by Apple. If you trust the download from the official
+              repository, try opening Trivor once, then choose Open Anyway for Trivor in System Settings → Privacy &amp; Security.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="previewQ">Which files can I preview in Finder?</summary>
+            <p data-i18n="previewA">
+              Quick Look supports self-contained GLB and glTF with embedded or accessible same-folder resources. If needed, enable
+              Trivor GLB &amp; glTF Preview and Trivor GLB &amp; glTF Thumbnail under Quick Look in System Settings → Extensions.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="budgetQ">How large can a Quick Look preview be?</summary>
+            <p data-i18n="budgetA">
+              Trivor picks a 128, 256, 384 or 512 MiB file budget based on your Mac and current system load. Geometry, textures and
+              scene complexity also count. Thumbnails have a 64 MiB limit. Open larger models in the app for progressive previews.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="localQ">Do my models leave my Mac?</summary>
+            <p data-i18n="localA">
+              Trivor opens, converts and renders models locally. You can view files offline, including models that use Draco,
+              meshopt or KTX2.
+            </p>
+          </details>
+          <details>
+            <summary data-i18n="historyQ">Where can I find older versions?</summary>
+            <p>
+              <a class="text-link" href="https://github.com/imboni/trivor/releases" data-href="releases-all">
+                <span data-i18n="history">Browse all releases</span>
+                <svg aria-hidden="true"><use href="#arrow" /></svg>
+              </a>
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
+    <footer class="shell">
+      <div class="brand">
+        <img src="assets/prism.png" width="38" height="38" alt="" />
+        Trivor
+      </div>
+      <span data-i18n="copyright">© 2026 imboni and contributors</span>
+      <a href="https://github.com/imboni/trivor" data-href="repo">GitHub</a>
+      <a href="https://github.com/imboni/trivor/releases" data-href="releases-all" data-i18n="history">Browse all releases</a>
+      <a class="text-link" href="https://github.com/imboni/trivor/releases/latest" data-href="releases">
+        <span data-i18n="download">Download for macOS</span>
+        <svg aria-hidden="true"><use href="#arrow" /></svg>
+      </a>
+    </footer>
+    <dialog aria-label="Trivor workspace" data-label="workspace">
+      <button class="glass" id="close-preview" data-label="close" aria-label="Close screenshot" autofocus>
+        <svg aria-hidden="true"><use href="#close" /></svg>
+      </button>
+      <div class="expanded" tabindex="0"></div>
+      <p data-i18n="pan">Swipe to explore the workspace</p>
+    </dialog>
   </body>
 </html>

@@ -1,18 +1,24 @@
 # Trivor product site
 
-Self-contained static landing page (`index.html`, `styles.css`, `main.js`, `assets/`). No build step. Release metadata is checked against the app's `package.json` version.
+Self-contained static landing page (`index.html`, `styles.css`, `main.js`, `camera.js`, `assets/`). No build step. Release metadata is checked against the app's `package.json` version.
 
 ## Assets
 
 | File | Purpose |
 |------|---------|
-| `assets/logo.png` | Favicon and brand mark |
+| `assets/prism.png` | 144 px rendition of the app’s glass prism for the header and favicon |
+| `assets/terrain.svg` | Wireframe landscape from the app welcome screen |
+| `assets/orbit.webp` | Default camera pose rendered by `camera.js`, used during loading and as a fallback |
+| `assets/fonts/` | Inter and JetBrains Mono web fonts with their OFL licenses |
+| `assets/logo.png` | Original mark retained for existing links |
 | `assets/screenshot-dark.png` | Dark theme screenshot (PNG fallback) |
 | `assets/screenshot-dark.webp` | Dark theme screenshot (preferred) |
 | `assets/screenshot-light.png` | Light theme screenshot (PNG fallback) |
 | `assets/screenshot-light.webp` | Light theme screenshot (preferred) |
 
-Screenshots are 1920px wide (2× for the 960px content column). WebP when supported; PNG as fallback.
+The workspace preview uses a 1920 × 1131 WebP screenshot with a PNG fallback for each theme. On narrow screens the larger view scrolls horizontally.
+
+The demo builds its own camera mesh locally using WebGL 2. Drag or use the arrow keys to rotate. Home resets the view. The toolbar exports the canvas in its current pose as a transparent PNG. Rotation only runs on request and pauses when the canvas leaves the viewport. The demo does not accept user files.
 
 ## Local preview
 
@@ -20,6 +26,13 @@ Screenshots are 1920px wide (2× for the 960px content column). WebP when suppor
 cd website
 python3 -m http.server 8080
 # open http://localhost:8080
+```
+
+From the repository root in a second terminal, run the browser checks with Python Playwright, Chromium and Pillow installed. `TRIVOR_CHROME` can select a different Chrome executable.
+
+```bash
+node scripts/check-website-release.mjs
+python3 tests/browser-website.py http://127.0.0.1:8080/
 ```
 
 ## Deploy
@@ -38,8 +51,8 @@ check the served HTML and JavaScript with the browser cache disabled.
 
 For every app release:
 
-1. Update `copy.en` and `copy.zh` in [main.js](./main.js), including new features, supported content and relevant limits. Keep the English HTML fallback and description/OG metadata in [index.html](./index.html) aligned.
-2. Set the HTML root's `data-site-version` to the app's package version. Update the HTML link marked `data-href="release-notes"` and `RELEASE_NOTES_URL` in `main.js` to `https://github.com/imboni/trivor/releases/tag/v{version}`. Update the HTML resource URLs to `main.js?v={version}` and `styles.css?v={version}` so a new release does not reuse an older release's cached script or stylesheet. Keep the download destination on `/releases/latest`.
+1. Update the English content and metadata in [index.html](./index.html) and the matching Chinese strings in [main.js](./main.js). Review the version badge, feature descriptions, format limits and installation guidance.
+2. Set the HTML root's `data-site-version` to the app's package version. Update the HTML link marked `data-href="release-notes"` and `RELEASE_NOTES_URL` in `main.js` to `https://github.com/imboni/trivor/releases/tag/v{version}`. Update the HTML resource URLs to `main.js?v={version}` and `styles.css?v={version}` so a new release does not reuse an older release's cached script or stylesheet. Keep the download destination on `/releases/latest`. For site updates between releases, increment the optional `&amp;rev=1` suffix on both entry points. The camera module inherits the same query.
 3. From the repository root, run `node scripts/check-website-release.mjs`. This dependency-free check runs before dependency installation in release CI and rejects mismatched version markers, release notes URLs or JavaScript/CSS version queries. It does not validate the meaning of the release copy or the live deployment.
 4. Preview both languages and themes at desktop and mobile widths. Check links, local image loading and browser errors, then push to `main` and verify Pages as above.
 
@@ -47,6 +60,7 @@ The full app release checklist is in [docs/RELEASE.md](../docs/RELEASE.md).
 
 ## Customize
 
-- Copy: `copy.en` / `copy.zh` in [main.js](./main.js)
-- Links: constants at the top of [main.js](./main.js)
-- Visual tokens: [styles.css](./styles.css)
+- [English copy and navigation](./index.html)
+- [Chinese copy and interactions](./main.js)
+- [Theme and layout](./styles.css)
+- [Camera geometry and shaders](./camera.js)

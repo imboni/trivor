@@ -45,6 +45,9 @@ try {
     failures.push(`website/main.js RELEASE_NOTES_URL is ${JSON.stringify(notesUrl) ?? "missing"}; expected ${JSON.stringify(expectedUrl)}.`);
   }
 
+  // A site can ship visual changes between app releases. Both entry points
+  // must reference the same site revision and the current app version.
+  const revisions = new Set();
   for (const [pattern, name, resource] of [
     [/<script\b[^>]*>/gi, "src", "main.js"],
     [/<link\b[^>]*>/gi, "href", "styles.css"],
@@ -57,11 +60,15 @@ try {
       failures.push(`website/index.html is missing the ${resource} resource; expected ${name}=${JSON.stringify(expectedResource)}.`);
     }
     for (const url of resourceUrls) {
-      if (url !== expectedResource) {
+      const normalized = url.replaceAll("&amp;", "&");
+      const suffix = normalized.match(/&rev=([1-9]\d*)$/);
+      revisions.add(suffix?.[1] ?? "");
+      if (normalized !== expectedResource + (suffix?.[0] ?? "")) {
         failures.push(`website/index.html ${resource} resource URL is ${JSON.stringify(url)}; expected ${JSON.stringify(expectedResource)}.`);
       }
     }
   }
+  if (revisions.size > 1) failures.push("main.js and styles.css must use the same site revision.");
 
   if (failures.length) throw new Error(failures.join("\n"));
   console.log(`Website release metadata matches Trivor ${version}. Review both languages and verify the Pages deployment before completing the release.`);
