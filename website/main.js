@@ -17,16 +17,15 @@ const zh = {
   features: "功能",
   formats: "格式",
   faq: "常见问题",
-  releaseNotes: "版本更新",
-  titleOne: "所见",
-  titleTwo: "即三维。",
-  description: "轻量的 macOS 三维模型查看器。在访达中预览模型，播放动画，从任意角度导出画面。",
+  top: "回到顶部",
+  description: "为 Mac 设计的三维模型查看器",
   download: "下载 macOS 版",
-  explore: "探索功能",
-  requirements: "免费开源 · macOS 13+ · Apple Silicon 与 Intel",
-  demo: "三维相机演示",
-  camera: "橙色与米白色的三维相机模型",
-  rotate: "相机模型，可拖动或用方向键旋转",
+  requirements: "免费开源 · macOS 13 及以上",
+  demo: "三维模型演示",
+  astronaut: "身穿太空服、漂浮在空中的宇航员",
+  previous: "上一个模型",
+  next: "下一个模型",
+  rotate: "拖动或用方向键旋转模型",
   drag: "拖动旋转模型",
   spin: "自动旋转",
   reset: "复位视角",
@@ -36,7 +35,8 @@ const zh = {
   gltf: "查看场景、材质与动画，另存为自包含 GLB 或内嵌资源的单文件 glTF。",
   mesh: "打开静态网格，导出带面法线的几何体。导出 OBJ 和 STL 时使用模型的默认姿势。",
   converted: "导入保留基础颜色的静态网格。PLY 最大 32 MiB，FBX 最大 16 MiB，DAE 最大 8 MiB。",
-  featureTitle: "走进 Trivor",
+  featureTitle: "所见即三维。",
+  featureBody: "打开文件夹，检查场景，从任意角度定格画面。模型始终留在你的 Mac 上。",
   workspace: "Trivor 工作区",
   screenshot: "Trivor 工作区中的相机模型、模型库、动画时间轴和检查器",
   expand: "放大查看工作区",
@@ -169,7 +169,7 @@ function localize() {
 function setTheme() {
   const theme = light ? "light" : "dark";
   root.dataset.theme = theme;
-  $('meta[name="theme-color"]').content = light ? "#eff5ff" : "#080e1c";
+  $('meta[name="theme-color"]').content = light ? "#0d4cbb" : "#020619";
   const path = "assets/screenshot-" + theme;
   const version = "?v=" + root.dataset.siteVersion;
   preview.querySelector("source").srcset = path + ".webp" + version;
@@ -224,43 +224,93 @@ if (typeof dialog.showModal === "function") {
   };
 }
 
+// Let the wordmark recede behind the clouds as the workspace comes into view.
 const stage = $(".stage");
-const terrain = $(".terrain");
-stage.addEventListener("pointermove", (event) => {
-  if (reduceMotion.matches || event.pointerType !== "mouse") return;
-  terrain.style.setProperty("--dx", (event.clientX / innerWidth - 0.5) * 18 + "px");
-  terrain.style.setProperty("--dy", (event.clientY / innerHeight - 0.5) * 11 + "px");
-});
-function centerTerrain() {
-  terrain.style.removeProperty("--dx");
-  terrain.style.removeProperty("--dy");
+const viewport = $(".viewport");
+let scrollFrame;
+function scrollScene() {
+  if (scrollFrame) return;
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0;
+    const distance = reduceMotion.matches ? 0 : Math.max(0, Math.min(scrollY, stage.offsetHeight));
+    stage.style.setProperty("--drift", distance * 0.22 + "px");
+  });
 }
-stage.addEventListener("pointerleave", centerTerrain);
-reduceMotion.addEventListener("change", centerTerrain);
+window.addEventListener("scroll", scrollScene, { passive: true });
+reduceMotion.addEventListener("change", scrollScene);
+scrollScene();
+
+const models = [
+  { name: "Aster", yaw: -32, pitch: 6 },
+  { name: "Orbit", yaw: 30, pitch: 18 },
+  { name: "Flux", yaw: -25, pitch: -14 },
+];
+let modelIndex = 0;
+let pose = { ...models[0] };
+const selection = $(".selection");
+function selectModel(step) {
+  modelIndex = (modelIndex + step + models.length) % models.length;
+  reset();
+  selection.querySelector(".count").textContent =
+    [modelIndex + 1, models.length].map(n => String(n).padStart(2, "0")).join(" / ");
+  selection.querySelector("strong").textContent = pose.name;
+  if (!reduceMotion.matches) {
+    canvas.animate([
+      { opacity: 0.35, transform: "translateX(" + 32 * step + "px) scale(.9)" },
+      { opacity: 1, transform: "none" },
+    ], { duration: 430, easing: "cubic-bezier(.18,.8,.24,1)" });
+  }
+}
+$("#prev-model").onclick = () => selectModel(-1);
+$("#next-model").onclick = () => selectModel(1);
 
 const spin = $("#spin");
 const wire = $("#mesh");
-const initial = { yaw: 30, pitch: 18 };
-let pose = { ...initial };
 let playing = false;
 let visible = true;
 let frame = 0;
 let previous = 0;
 let drag;
+let wireFraction = 0;
+let wipe;
 function draw() {
-  render?.(pose.yaw, pose.pitch, wire.getAttribute("aria-pressed") === "true", light);
+  render?.(pose.name, pose.yaw, pose.pitch, wireFraction, light);
+}
+function finishWipe() {
+  if (!wipe) return;
+  wireFraction = wipe.to;
+  wipe = undefined;
+  viewport.style.removeProperty("--scan");
 }
 function tick(time) {
-  if (previous) pose.yaw = (pose.yaw + Math.min(time - previous, 60) * 0.032) % 360;
+  if (playing && previous) pose.yaw = (pose.yaw + Math.min(time - previous, 60) * 0.032) % 360;
   previous = time;
+  if (wipe) {
+    const t = Math.max(0, (time - wipe.start) / wipe.duration);
+    if (t >= 1) finishWipe();
+    else {
+      wireFraction = wipe.from + (wipe.to - wipe.from) * t * t * (3 - 2 * t);
+      viewport.style.setProperty("--scan", wireFraction * 100 + "%");
+    }
+  }
   draw();
-  frame = requestAnimationFrame(tick);
+  if (playing || wipe) frame = requestAnimationFrame(tick);
 }
 function syncPlayback() {
+  const paused = !visible || document.hidden;
+  viewport.classList.toggle("paused", paused);
   cancelAnimationFrame(frame);
   previous = 0;
-  if (playing && visible && !document.hidden && render) frame = requestAnimationFrame(tick);
+  if (paused || !render) return;
+  if (playing || wipe) frame = requestAnimationFrame(tick);
 }
+reduceMotion.addEventListener("change", () => {
+  if (reduceMotion.matches && wipe) {
+    finishWipe();
+    draw();
+    syncPlayback();
+  }
+});
 function play(value) {
   playing = value;
   spin.setAttribute("aria-pressed", String(playing));
@@ -278,8 +328,10 @@ function resize() {
   draw();
 }
 function reset() {
+  finishWipe();
+  wireFraction = 0;
   play(false);
-  pose = { ...initial };
+  pose = { ...models[modelIndex] };
   wire.setAttribute("aria-pressed", "false");
   draw();
 }
@@ -310,14 +362,28 @@ canvas.onkeydown = (event) => {
 };
 spin.onclick = () => play(!playing);
 wire.onclick = () => {
-  wire.setAttribute("aria-pressed", String(wire.getAttribute("aria-pressed") !== "true"));
-  draw();
+  const enabled = wire.getAttribute("aria-pressed") !== "true";
+  wire.setAttribute("aria-pressed", String(enabled));
+  const to = Number(enabled);
+  wipe = {
+    from: wireFraction,
+    to,
+    start: performance.now(),
+    duration: Math.max(1, 660 * Math.abs(to - wireFraction)),
+  };
+  if (reduceMotion.matches) {
+    finishWipe();
+    draw();
+  }
+  syncPlayback();
 };
 $("#reset-view").onclick = reset;
 $("#save").onclick = () => {
   // Capture the current frame before the browser discards the WebGL back buffer.
   saveError = false;
   notice.textContent = "";
+  const name = pose.name;
+  finishWipe();
   draw();
   canvas.toBlob((blob) => {
     if (!blob) {
@@ -327,7 +393,7 @@ $("#save").onclick = () => {
     }
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = "Trivor-Orbit.png";
+    link.download = "Trivor-" + name + ".png";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   }, "image/png");
@@ -336,13 +402,14 @@ $("#save").onclick = () => {
 function showDemo(ready) {
   canvas.hidden = !ready;
   $(".poster").hidden = ready;
+  selection.hidden = !ready;
   $(".controls").hidden = !ready;
   $(".drag-hint").hidden = !ready;
 }
 async function mountDemo() {
   try {
-    const { cameraRenderer } = await import("./camera.js" + new URL(import.meta.url).search);
-    render = cameraRenderer(canvas);
+    const { modelRenderer } = await import("./camera.js" + new URL(import.meta.url).search);
+    render = modelRenderer(canvas);
     showDemo(true);
     resize();
   } catch {
@@ -357,9 +424,10 @@ new IntersectionObserver(([entry]) => {
 }).observe(canvas);
 new ResizeObserver(() => {
   if (render) resize();
-}).observe($(".viewport"));
+}).observe(viewport);
 canvas.addEventListener("webglcontextlost", (event) => {
   event.preventDefault();
+  finishWipe();
   play(false);
   render = undefined;
   showDemo(false);

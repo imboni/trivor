@@ -25,8 +25,9 @@ def check_layout(page, width, lang, theme):
     assert page.locator("html").get_attribute("data-site-version") == VERSION
     assert page.locator(".release span").first.inner_text() == "v" + VERSION
     assert page.locator(".release").get_attribute("href") == RELEASES + "tag/v" + VERSION
-    assert page.locator(".primary").get_attribute("href") == RELEASES + "latest"
-    assert ("下载" in page.locator(".primary").inner_text()) == (lang == "zh-Hans")
+    for button in page.locator(".primary").all():
+        assert button.get_attribute("href") == RELEASES + "latest"
+        assert ("下载" in button.inner_text()) == (lang == "zh-Hans")
     assert ("⌘F" in page.locator(".feature-list").inner_text())
     assert page.evaluate("""() => Array.from(document.querySelectorAll('[data-i18n]'))
         .every(e=>e.textContent.trim() && e.textContent !== 'undefined')""")
@@ -40,14 +41,21 @@ def check_layout(page, width, lang, theme):
           return r.left>=0 && r.right<=innerWidth && el.scrollWidth<=el.clientWidth+1;
         })"""), (width, lang)
     assert page.locator("canvas").is_visible()
+    assert page.evaluate("""() => {
+        const rect = s => document.querySelector(s).getBoundingClientRect();
+        const boxes = ['.intro', '.controls', '.selection'].map(rect);
+        return boxes.every((a, i) => a.left >= 0 && a.right <= innerWidth &&
+          boxes.slice(i + 1).every(b => a.right <= b.left || b.right <= a.left ||
+            a.bottom <= b.top || b.bottom <= a.top));
+    }"""), (width, lang, theme, "overlapping controls")
     print("PASS layout", width, lang, theme)
 
 
-def check_png(page):
+def check_png(page, model="Aster"):
     with page.expect_download() as download:
         page.locator("#save").click()
     file = download.value
-    assert file.suggested_filename == "Trivor-Orbit.png"
+    assert file.suggested_filename == f"Trivor-{model}.png"
     from PIL import Image
     with Image.open(file.path()) as image:
         assert image.format == "PNG" and image.mode == "RGBA"
@@ -88,6 +96,48 @@ def check_controls(page):
         assert page.locator(button).get_attribute("aria-pressed") == "false"
     assert check_png(page) == original
     print("PASS rotate, wireframe, reset, keyboard and PNG transparency")
+
+
+def check_models(page):
+    label = page.locator(".model-info strong")
+    assert label.inner_text() == "Aster"
+    initial = check_png(page)
+    page.locator("#spin").click()
+    page.locator("#mesh").click()
+    for direction, model in [("prev", "Flux"), ("prev", "Orbit"), ("next", "Flux"), ("next", "Aster")]:
+        page.locator(f"#{direction}-model").click()
+        assert label.inner_text() == model
+        for button in ("#mesh", "#spin"):
+            assert page.locator(button).get_attribute("aria-pressed") == "false"
+        pixels = check_png(page, model)
+        assert (pixels == initial) == (model == "Aster")
+        page.locator("#mesh").click()
+        assert check_png(page, model) != pixels
+    page.locator("#reset-view").click()
+    print("PASS gallery wraparound, view reset and per-model PNG export")
+
+
+def check_motion(page):
+    # Switch modes while the sweep is running. A still should always contain a complete view.
+    page.emulate_media(reduced_motion="no-preference")
+    page.locator("#mesh").click()
+    page.wait_for_function("document.querySelector('.viewport').style.getPropertyValue('--scan') !== ''")
+    early = check_png(page)
+    assert early == check_png(page)
+    page.evaluate("""() => {
+        const click = id => document.getElementById(id).click();
+        click('mesh'); click('next-model'); click('prev-model'); click('spin');
+        window.scrollTo({top: document.body.scrollHeight, behavior: 'instant'});
+    }""")
+    page.wait_for_selector(".viewport.paused", state="attached")
+    page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+    page.wait_for_selector(".viewport.paused", state="detached")
+    assert page.locator("#spin").get_attribute("aria-pressed") == "true"
+    assert page.locator(".model-info strong").inner_text() == "Aster"
+    page.locator("#reset-view").click()
+    page.emulate_media(reduced_motion="reduce")
+    assert page.locator(".viewport").evaluate("el=>getComputedStyle(el).animationName") == "none"
+    print("PASS sweep export, rapid switching, offscreen pause, resume and reduced motion")
 
 
 def check_details(page, mobile):
@@ -147,6 +197,8 @@ def main():
                         check_layout(page, width, lang, theme)
                 if width in (1440, 390):
                     check_controls(page)
+                    check_models(page)
+                    check_motion(page)
                     check_details(page, width == 390)
                     page.evaluate("window.scrollTo(0,0)")
             page.reload(wait_until="networkidle")
@@ -163,6 +215,7 @@ def main():
             assert page.locator(".poster").is_visible()
             page.locator(".poster").evaluate("el=>el.decode()")
             assert not page.locator(".controls").is_visible()
+            assert not page.locator(".selection").is_visible()
             assert page.locator("html").get_attribute("lang") == "en"
             page.locator("#lang-toggle").click()
             assert page.locator("html").get_attribute("lang") == "zh-Hans"
